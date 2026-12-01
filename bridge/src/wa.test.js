@@ -360,7 +360,8 @@ function fakeWa({ authName = 'auth', ...opts } = {}) {
     authDir,
     onStatus: (s) => statuses.push(s),
     exit: (code) => exits.push(code),
-    makeSocket: () => { const sock = { ev: new EventEmitter(), user: { id: SELF } }; socks.push(sock); return sock; },
+    makeSocket: (config) => { const sock = { ev: new EventEmitter(), user: { id: SELF }, config }; socks.push(sock); return sock; },
+    fetchVersion: async () => ({ version: [2, 3000, 1] }),
     useAuth: async () => { authLoads++; return { state: {}, saveCreds: () => {} }; },
     retryMs: 0,
     printQr: () => {},
@@ -380,6 +381,16 @@ test('qr and open are reported as status (qr with its string, open with selfJid,
   assert.equal(api.selfJid, SELF);
   assert.deepEqual(w.statuses.map(({ at, ...s }) => s), [{ state: 'connecting' }, { state: 'qr', qr: 'QR-1' }, { state: 'open', selfJid: SELF }]);
   assert.ok(w.statuses.every((s) => !Number.isNaN(Date.parse(s.at))));
+});
+
+test('each connect uses the current WA web version (stale bundled one gets 405); falls back to the bundled one if the fetch fails', async () => {
+  const ok = fakeWa({ fetchVersion: async () => ({ version: [2, 3000, 1056491763] }) });
+  await tick(); await tick();
+  assert.deepEqual(ok.last().config.version, [2, 3000, 1056491763]);
+  const down = fakeWa({ fetchVersion: async () => { throw new Error('offline'); } });
+  await tick(); await tick();
+  assert.equal(down.socks.length, 1);
+  assert.equal('version' in down.last().config, false);
 });
 
 test('loggedOut wipes the auth dir, reports logged_out, reloads auth and reconnects (no exit)', async () => {

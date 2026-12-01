@@ -1,6 +1,7 @@
 import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
+  fetchLatestBaileysVersion,
   isJidBroadcast,
   isJidGroup,
   isLidUser,
@@ -196,7 +197,7 @@ export function createNormalizer({
 // onSkippedGroup(groupJid, timestampMs, subject|null): a message from a group outside allowGroup (seen-chats registry).
 export async function connectWa({
   authDir, onStatus = () => {}, exit = (code) => process.exit(code),
-  makeSocket = makeWASocket, useAuth = useMultiFileAuthState, retryMs = 3000,
+  makeSocket = makeWASocket, useAuth = useMultiFileAuthState, retryMs = 3000, fetchVersion = fetchLatestBaileysVersion,
   printQr = (qr) => qrcode.generate(qr, { small: true }),
   download = (m) => downloadMediaMessage(m, 'buffer', {}), transcribe = createTranscriber(), shouldTranscribe, allowGroup, onSkippedGroup = () => {},
   saveDocument, notice, nameOf, describeImage, shouldDescribe,
@@ -245,9 +246,13 @@ export async function connectWa({
   };
 
   return new Promise((resolve) => {
-    function connect() {
+    async function connect() {
       report({ state: 'connecting' });
+      // The WA web version bundled in Baileys goes stale and WhatsApp then closes every attempt with 405;
+      // fetching the current one on each connect keeps reconnects working. Offline -> bundled version.
+      const version = await fetchVersion().then((v) => v.version, () => undefined);
       sock = makeSocket({
+        ...(version && { version }),
         auth: auth.state,
         logger,
         // Our own sends are not re-emitted as fromMe messages (they are not the owner activity).
