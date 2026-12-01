@@ -393,6 +393,44 @@ test('each connect uses the current WA web version (stale bundled one gets 405);
   assert.equal('version' in down.last().config, false);
 });
 
+test('the default version lookup reads WhatsApp Web and omits the override on failure', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('{"client_revision": 1056491763}'));
+  const opts = { fetchVersion: undefined, retryMs: 3000 };
+  const ok = fakeWa(opts);
+  await tick();
+  assert.equal(new URL(fetch.mock.calls[0].arguments[0]).hostname, 'web.whatsapp.com');
+  assert.deepEqual(ok.last().config.version, [2, 3000, 1056491763]);
+
+  fetch.mock.mockImplementation(async () => new Response('', { status: 503 }));
+  const down = fakeWa(opts);
+  await tick();
+  assert.equal('version' in down.last().config, false);
+  t.mock.timers.tick(opts.retryMs);
+  for (const { arguments: [, { signal }] } of fetch.mock.calls) assert.equal(signal.aborted, false);
+});
+
+test('a stalled version lookup falls back within one reconnect interval', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const retryMs = 3000;
+  const w = fakeWa({ retryMs, fetchVersion: () => new Promise(() => {}) });
+  await tick();
+  assert.equal(w.socks.length, 0);
+  t.mock.timers.tick(retryMs);
+  await tick();
+  assert.equal(w.socks.length, 1);
+  assert.equal('version' in w.last().config, false);
+  w.emit({ connection: 'open' });
+  assert.equal((await w.p).selfJid, SELF);
+});
+
+test('socket setup failures reject the initial connection promise', async () => {
+  const error = new Error('socket setup failed');
+  for (const makeSocket of [() => { throw error; }, () => Promise.reject(error)]) {
+    await assert.rejects(fakeWa({ makeSocket }).p, (e) => e === error);
+  }
+});
+
 test('loggedOut wipes the auth dir, reports logged_out, reloads auth and reconnects (no exit)', async () => {
   const w = fakeWa();
   await tick();
