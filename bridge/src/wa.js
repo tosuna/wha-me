@@ -1,6 +1,7 @@
 import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
+  fetchLatestWaWebVersion,
   isJidBroadcast,
   isJidGroup,
   isLidUser,
@@ -196,7 +197,7 @@ export function createNormalizer({
 // onSkippedGroup(groupJid, timestampMs, subject|null): a message from a group outside allowGroup (seen-chats registry).
 export async function connectWa({
   authDir, onStatus = () => {}, exit = (code) => process.exit(code),
-  makeSocket = makeWASocket, useAuth = useMultiFileAuthState, retryMs = 3000,
+  makeSocket = makeWASocket, useAuth = useMultiFileAuthState, retryMs = 3000, fetchVersion = fetchLatestWaWebVersion,
   printQr = (qr) => qrcode.generate(qr, { small: true }),
   download = (m) => downloadMediaMessage(m, 'buffer', {}), transcribe = createTranscriber(), shouldTranscribe, allowGroup, onSkippedGroup = () => {},
   saveDocument, notice, nameOf, describeImage, shouldDescribe,
@@ -244,10 +245,30 @@ export async function connectWa({
     markRead: (keys) => sock.readMessages(keys),
   };
 
-  return new Promise((resolve) => {
-    function connect() {
+  return new Promise((resolve, reject) => {
+    async function connect() {
       report({ state: 'connecting' });
-      sock = makeSocket({
+      // The WA web version bundled in Baileys goes stale and WhatsApp then closes every attempt with 405;
+      // Limit each lookup to one reconnect interval. On failure or timeout, let Baileys use its bundled version.
+      const controller = new AbortController();
+      let timer;
+      let version;
+      try {
+        const deadline = new Promise((done) => {
+          timer = setTimeout(() => {
+            done();
+            controller.abort();
+          }, retryMs);
+        });
+        const result = await Promise.race([fetchVersion({ signal: controller.signal }), deadline]);
+        if (!result?.error) version = result?.version;
+      } catch {
+        // Keep the version unset when the lookup throws or rejects.
+      } finally {
+        clearTimeout(timer);
+      }
+      sock = await makeSocket({
+        ...(version && { version }),
         auth: auth.state,
         logger,
         // Our own sends are not re-emitted as fromMe messages (they are not the owner activity).
@@ -300,6 +321,6 @@ export async function connectWa({
         }
       });
     }
-    connect();
+    connect().catch(reject);
   });
 }
