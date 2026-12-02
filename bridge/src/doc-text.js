@@ -1,11 +1,41 @@
+import { execFile } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
-import { chmod, rename, writeFile } from 'node:fs/promises';
+import { chmod, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import ExcelJS from 'exceljs';
 
 // Spreadsheets the reply agent can read: <file>.xlsx -> <file>.xlsx.rows.jsonl next to it (Read cannot parse .xlsx).
 // Per sheet: {sheet, hidden, headerRow, columns, rows}, then one line per non-empty row: {sheet, row, fill, fillRaw?, fills?, cells}.
 // The fill colors are kept because contacts mark the rows to process with them.
+
+// The workbook is untrusted (a zip bomb, or just a huge one): it is parsed in a child process with a heap cap and a timeout,
+// after a check of the sizes its zip declares. Real 5-sheet, 4.5k-row report: 3.3 MB unzipped, ~185 MB RSS, 0.5 s, 2.5 MB sidecar.
+// ponytail: guessed caps, ~15x that report; raise them if legit workbooks get skipped.
+const MAX_UNZIPPED_BYTES = 50 * 1024 * 1024;
+const CHILD_HEAP_MB = 512;
+const CHILD_TIMEOUT_MS = 60 * 1000;
+const MAX_SIDECAR_BYTES = 20 * 1024 * 1024;
+const SELF = fileURLToPath(import.meta.url);
+
+// Total uncompressed size the zip's central directory declares (Infinity: not a readable zip, or zip64). The child's heap
+// cap and timeout still cover a zip that lies about it.
+export function unzippedSize(buf) {
+  const eocd = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  if (eocd < 0 || eocd + 22 > buf.length) return Infinity;
+  const count = buf.readUInt16LE(eocd + 10);
+  let at = buf.readUInt32LE(eocd + 16);
+  let total = 0;
+  for (let i = 0; i < count; i++) {
+    if (at + 46 > buf.length || buf.readUInt32LE(at) !== 0x02014b50) return Infinity;
+    const size = buf.readUInt32LE(at + 24);
+    if (size === 0xffffffff) return Infinity;
+    total += size;
+    at += 46 + buf.readUInt16LE(at + 28) + buf.readUInt16LE(at + 30) + buf.readUInt16LE(at + 32);
+  }
+  return total;
+}
 
 // Excel theme color index -> clrScheme element (0/1 and 2/3 are swapped against the XML order).
 const THEME_SLOTS = ['lt1', 'dk1', 'lt2', 'dk2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hlink', 'folHlink'];
@@ -122,22 +152,57 @@ export async function xlsxRows(path) {
   return out;
 }
 
-// Writes <path>.rows.jsonl (0600, atomically) for an .xlsx without one; returns its path, or null for other files.
-export async function ensureSidecar(path) {
+// Child side: writes <path>.rows.jsonl (0600, through a .tmp + rename). Lines past maxBytes are dropped and a last
+// {truncated, rowsWritten, rowsTotal} line says so.
+async function writeSidecar(path, maxBytes) {
+  const lines = await xlsxRows(path);
+  const out = [];
+  let size = 0;
+  for (const l of lines) {
+    const text = JSON.stringify(l);
+    size += Buffer.byteLength(text) + 1;
+    if (size > maxBytes) {
+      const count = (ls) => ls.filter((x) => x.row).length;
+      out.push(JSON.stringify({ truncated: true, rowsWritten: count(lines.slice(0, out.length)), rowsTotal: count(lines) }));
+      break;
+    }
+    out.push(text);
+  }
+  const tmp = `${path}.rows.jsonl.tmp`;
+  await writeFile(tmp, `${out.join('\n')}\n`, { mode: 0o600 });
+  await chmod(tmp, 0o600);
+  await rename(tmp, `${path}.rows.jsonl`);
+}
+
+// <path>.rows.jsonl for an .xlsx without one: returns its path, null for other files or a workbook over the unzipped cap
+// (logged). Converted in a child process (heap cap, killed on timeout); a failure rejects and leaves no sidecar or temp file.
+export async function ensureSidecar(path, {
+  maxUnzippedBytes = MAX_UNZIPPED_BYTES, timeoutMs = CHILD_TIMEOUT_MS, maxSidecarBytes = MAX_SIDECAR_BYTES, log = console.error,
+} = {}) {
   if (!/\.xlsx$/i.test(path)) return null;
   const side = `${path}.rows.jsonl`;
   if (existsSync(side)) return side;
-  const text = (await xlsxRows(path)).map((l) => JSON.stringify(l)).join('\n');
-  const tmp = `${side}.tmp`;
-  await writeFile(tmp, `${text}\n`, { mode: 0o600 });
-  await chmod(tmp, 0o600);
-  await rename(tmp, side);
+  const unzipped = unzippedSize(await readFile(path));
+  if (unzipped > maxUnzippedBytes) {
+    log(`doc-text: skipped ${path}: ${unzipped} bytes uncompressed (cap ${maxUnzippedBytes})`);
+    return null;
+  }
+  try {
+    await promisify(execFile)(process.execPath, [`--max-old-space-size=${CHILD_HEAP_MB}`, SELF, '--one', path, String(maxSidecarBytes)], {
+      timeout: timeoutMs, killSignal: 'SIGKILL',
+    });
+  } catch (e) {
+    await rm(`${side}.tmp`, { force: true });
+    throw new Error(e.killed ? `conversion killed after ${timeoutMs} ms` : `conversion failed: ${String(e.stderr || e.message).trim().split('\n').at(-1)}`);
+  }
   return side;
 }
 
 // Backfill: `npm run doc-text [dir]` writes the missing sidecars under dir (default state/media) and records which chat
 // each older file belongs to from <dir>/../history (media-store.js indexHistory); ambiguous names are printed and skipped.
-if (import.meta.main) {
+if (import.meta.main && process.argv[2] === '--one') {
+  await writeSidecar(process.argv[3], Number(process.argv[4]));
+} else if (import.meta.main) {
   const dir = resolve(process.argv[2] ?? new URL('../state/media', import.meta.url).pathname);
   const { indexHistory } = await import('./media-store.js');
   if (existsSync(dir)) console.log(`doc-text: ${indexHistory({ dir, historyDir: join(dir, '..', 'history') })} files newly linked to their chat`);

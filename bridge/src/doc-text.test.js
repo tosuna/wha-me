@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ExcelJS from 'exceljs';
-import { colorOf, ensureSidecar, xlsxRows } from './doc-text.js';
+import { colorOf, ensureSidecar, unzippedSize, xlsxRows } from './doc-text.js';
 
 const solid = (argb) => ({ type: 'pattern', pattern: 'solid', fgColor: { argb } });
 // ExcelJS's default theme (Office 2007): index 6 = accent3 = 9BBB59 (green).
@@ -95,4 +95,33 @@ test('ensureSidecar writes <file>.rows.jsonl (0600) once, only for .xlsx', async
   writeFileSync(csv, 'a,b\n1,2\n');
   assert.equal(await ensureSidecar(csv), null);
   assert.ok(!existsSync(`${csv}.rows.jsonl`));
+});
+
+test('unzippedSize sums the zip central directory; ensureSidecar skips a workbook over the cap, with a logged reason', async () => {
+  const { path } = await fixture();
+  const size = unzippedSize(readFileSync(path));
+  assert.ok(size > 1000, String(size));
+  assert.equal(unzippedSize(Buffer.from('not a zip')), Infinity);
+  const logs = [];
+  assert.equal(await ensureSidecar(path, { maxUnzippedBytes: size - 1, log: (m) => logs.push(m) }), null);
+  assert.ok(!existsSync(`${path}.rows.jsonl`));
+  assert.match(logs.join('\n'), /uncompressed/);
+});
+
+test('ensureSidecar converts in a child process: a timeout kills it and leaves no sidecar and no temp file', async () => {
+  const { path } = await fixture();
+  writeFileSync(`${path}.rows.jsonl.tmp`, 'partial'); // as a killed child would leave it
+  await assert.rejects(ensureSidecar(path, { timeoutMs: 1 }));
+  assert.ok(!existsSync(`${path}.rows.jsonl`));
+  assert.ok(!existsSync(`${path}.rows.jsonl.tmp`));
+});
+
+test('ensureSidecar caps the sidecar size: rows past the cap are dropped and a last line says so, with the counts', async () => {
+  const { path } = await fixture();
+  const side = await ensureSidecar(path, { maxSidecarBytes: 400 });
+  const lines = readFileSync(side, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.ok(Buffer.byteLength(lines.slice(0, -1).map((l) => JSON.stringify(l)).join('\n')) <= 400);
+  const total = (await xlsxRows(path)).filter((l) => l.row).length;
+  assert.deepEqual(lines.at(-1), { truncated: true, rowsWritten: lines.filter((l) => l.row).length, rowsTotal: total });
+  assert.ok(lines.filter((l) => l.row).length < total);
 });
