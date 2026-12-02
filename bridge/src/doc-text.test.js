@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ExcelJS from 'exceljs';
@@ -124,4 +126,16 @@ test('ensureSidecar caps the sidecar size: rows past the cap are dropped and a l
   const total = (await xlsxRows(path)).filter((l) => l.row).length;
   assert.deepEqual(lines.at(-1), { truncated: true, rowsWritten: lines.filter((l) => l.row).length, rowsTotal: total });
   assert.ok(lines.filter((l) => l.row).length < total);
+});
+
+test('backfill CLI (`npm run doc-text <dir>`) exits 0 and writes the missing sidecars', async () => {
+  const { path } = await fixture();
+  const root = mkdtempSync(join(tmpdir(), 'doc-text-cli-'));
+  const day = join(root, 'media', '2026-01-01');
+  mkdirSync(day, { recursive: true });
+  mkdirSync(join(root, 'history'));
+  copyFileSync(path, join(day, 'MSG9-book.xlsx'));
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL('./doc-text.js', import.meta.url)), join(root, 'media')], { timeout: 30_000, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(existsSync(join(day, 'MSG9-book.xlsx.rows.jsonl')));
 });
