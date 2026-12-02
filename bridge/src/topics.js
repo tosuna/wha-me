@@ -288,15 +288,15 @@ export function createTopics({ profile, file, mediaDir, now = Date.now, log = co
     }
     const perFact = Map.groupBy(pairs, (p) => p.f.id);
     let ambiguous = 0;
-    const ok = pairs.filter((p) => perFact.get(p.f.id).length === 1);
     for (const [id, list] of perFact) if (list.length > 1) { ambiguous++; out(`topics backfill: skipped fact ${id}: ${list.length} documents match`); }
-    const perDoc = Map.groupBy(ok, (p) => p.d.file);
+    // Over all pairs, ambiguous facts included: a document is ambiguous by every fact it matches.
+    const perDoc = Map.groupBy(pairs, (p) => p.d.file);
     const linked = { facts: new Set(), docs: new Set() };
     tx(() => {
       for (const [file, list] of perDoc) {
         const topicIds = new Set(list.map((p) => p.f.topic_id));
         if (topicIds.size > 1) { ambiguous++; out(`topics backfill: skipped ${file}: matches facts in ${topicIds.size} topics`); continue; }
-        for (const { f, d } of list) if (linkDoc(f.id, d)) { linked.facts.add(f.id); linked.docs.add(d.file); }
+        for (const { f, d } of list) if (perFact.get(f.id).length === 1 && linkDoc(f.id, d)) { linked.facts.add(f.id); linked.docs.add(d.file); }
       }
     });
     return { facts: linked.facts.size, docs: linked.docs.size, ambiguous };
