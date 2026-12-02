@@ -747,9 +747,9 @@ export function createBridge({
     } catch (e) {
       return say(`no envié ${f.name} a ${contact.name}: ${e.message}`);
     }
-    store.addSentId(msgId);
     const at = clock.now().getTime();
     try {
+      store.addSentId(msgId);
       await saveDocument({ id: msgId, fileName: f.name, at, buf: buffer, chat: jid });
       append(jid, { author: OWNER, text: `[documento: ${f.name}]`, at });
     } catch (e) {

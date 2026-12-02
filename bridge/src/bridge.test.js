@@ -2737,6 +2737,18 @@ test('execution (live): sent but not recorded locally -> the owner hears it was 
   assert.ok(s.toSelf().includes('envié reporte.csv a Bea, pero no lo pude registrar: disco lleno'), s.toSelf().join('\n---\n'));
 });
 
+test('execution (live): a failed sent-id record is a recording failure; the remaining files are still delivered', async () => {
+  const sentDocs = [];
+  const wa = { sendDocument: async (jid, doc) => { sentDocs.push(doc.fileName); return `DOC${sentDocs.length}`; } };
+  const s = setup({ contacts: LIVE_BEA, execution: writes({ 'a.csv': 'a\n', 'b.csv': 'b\n' }), wa });
+  const addSentId = s.store.addSentId.bind(s.store);
+  s.store.addSentId = (id) => { if (id === 'DOC1') throw new Error('store roto'); return addSentId(id); };
+  addProp(s);
+  await approve(s);
+  assert.deepEqual(sentDocs.sort(), ['a.csv', 'b.csv']);
+  assert.ok(s.toSelf().includes('envié a.csv a Bea, pero no lo pude registrar: store roto'), s.toSelf().join('\n---\n'));
+});
+
 test('execution (live): a failed send is still reported as "no envié"', async () => {
   const s = setup({ contacts: LIVE_BEA, execution: writes({ 'reporte.csv': 'a\n' }), wa: { sendDocument: async () => { throw new Error('socket cerrado'); } } });
   addProp(s);
