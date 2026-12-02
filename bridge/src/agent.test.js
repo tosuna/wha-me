@@ -853,6 +853,49 @@ test('runInvestigation rejects for a tenant without infra; the reply run never g
   assert.ok(!after(calls[0].args, '--settings')[0].includes('mcp__infra__'));
 });
 
+// --- work run (autonomous contacts): the investigation's read-only tool set, infra only when the tenant has it ---
+
+async function workCall(knowledge = KNOWLEDGE, who = contact) {
+  const { spawn, calls } = fakeSpawn(RESULT('REPLY:\nhola'));
+  const agent = createAgent({ profile: PROFILE, workspace: WORKSPACE, knowledge, spawn, readFile });
+  const out = await agent.runWork({ contact: who, transcript: [{ author: 'CONTACTO', text: 'ciérralo', at: 0 }], health: [], topics: [], handoff: { ...HANDOFF, type: 'action' } });
+  return { out, ...calls[0] };
+}
+
+test('runWork: read-only tools only (no Bash/Edit/Write), PROPOSE instructions, opus/high/20 min defaults; no infra without tenant infra', async () => {
+  const { out, args, opts } = await workCall();
+  assert.equal(out.result, 'REPLY:\nhola');
+  const [, prompt] = args;
+  assert.ok(prompt.startsWith('Mode: reply run.'));
+  assert.match(prompt, /<handoff>\n\{"type":"action"/);
+  assert.match(prompt, /Mode: WORK RUN/);
+  assert.match(prompt, /READ-ONLY/);
+  assert.match(prompt, /PROPOSE:/);
+  assert.doesNotMatch(prompt, /DRAFT|CREDENCIAL_VENCIDA|infra MCP/);
+  assert.deepEqual(after(args, '--tools'), ['Read,Grep,Glob']);
+  assert.ok(args.includes('--restricted'));
+  assert.ok(!args.includes('--permission-mode'));
+  const { permissions } = JSON.parse(after(args, '--settings')[0]);
+  assert.deepEqual(permissions.allow.sort(), ['mcp__codegraph__codegraph_explore', ...ACME_DB_TOOLS].sort());
+  assert.ok(!permissions.allow.some((t) => /^(Bash|Edit|Write|NotebookEdit)/.test(t)));
+  assert.deepEqual(Object.keys(mcpServersOf(args)), ['codegraph', 'acme-db']);
+  assert.deepEqual(after(args, '--model'), ['opus']);
+  assert.deepEqual(after(args, '--effort'), ['high']);
+  assert.deepEqual(after(args, '--max-budget-usd'), ['3']);
+  assert.equal(opts.env.GH_TOKEN, undefined);
+});
+
+test('runWork with tenant infra: the infra MCP, its tools and the CREDENCIAL_VENCIDA rule', async () => {
+  const { args } = await workCall({ ...KNOWLEDGE, tenants: { ...KNOWLEDGE.tenants, demo: { ...KNOWLEDGE.tenants.demo, infra: INFRA } } }, { ...contact, model: 'sonnet', investigateEffort: 'max' });
+  assert.deepEqual(Object.keys(mcpServersOf(args)), ['codegraph', 'acme-db', 'infra']);
+  const { permissions } = JSON.parse(after(args, '--settings')[0]);
+  assert.deepEqual(permissions.allow.sort(), ['mcp__codegraph__codegraph_explore', ...ACME_DB_TOOLS, ...INFRA_TOOLS].sort());
+  assert.match(args[1], /CREDENCIAL_VENCIDA:/);
+  assert.deepEqual(after(args, '--tools'), ['Read,Grep,Glob']);
+  assert.deepEqual(after(args, '--model'), ['sonnet']);
+  assert.deepEqual(after(args, '--effort'), ['max']);
+});
+
 test('persona template defers the output format to the reply prompt (no "one message... nothing else" that fights REPLY:)', () => {
   const tpl = readFileSync(fileURLToPath(new URL('../../skills/example-persona.md', import.meta.url)), 'utf8');
   assert.doesNotMatch(tpl, /nothing else/i);
@@ -922,7 +965,7 @@ test('reply and investigation runs link only this chat\'s documents into a per-r
     { author: 'CONTACTO', text: '[documento: theirs.csv]', at: DOC_AT }, // typed: another chat's file
     { author: 'CONTACTO', text: '[documento: loose.csv]', at: DOC_AT }, // saved, but no index entry
   ];
-  for (const run of ['runReply', 'runInvestigation']) {
+  for (const run of ['runReply', 'runInvestigation', 'runWork']) {
     const { prompt, seen, docs, error } = await docRun(run, transcript, bridge);
     assert.equal(error, null);
     assert.equal(docs.length, 1, run);
@@ -941,7 +984,7 @@ test('reply and investigation runs link only this chat\'s documents into a per-r
 
 test('reply and investigation runs cannot read auth, auth-tg, contacts.json or state/ (media included)', async () => {
   const { bridge, state } = checkoutFixture();
-  for (const run of ['runReply', 'runInvestigation']) {
+  for (const run of ['runReply', 'runInvestigation', 'runWork']) {
     const { args } = await docRun(run, [], bridge);
     assert.ok(!after(args, '--add-dir').some((d) => d.startsWith(state)), run);
     const { deny } = JSON.parse(after(args, '--settings')[0]).permissions;
@@ -952,7 +995,7 @@ test('reply and investigation runs cannot read auth, auth-tg, contacts.json or s
 test('reply runs cannot read the checkout beside the path to the configured skill (e.g. the rest of private/)', async () => {
   const { root, bridge } = checkoutFixture();
   const profile = { ...PROFILE, skill: { ...PROFILE.skill, dir: join(root, 'private/skills/mine') } };
-  for (const run of ['runReply', 'runInvestigation']) {
+  for (const run of ['runReply', 'runInvestigation', 'runWork']) {
     const { deny } = JSON.parse(after((await docRun(run, [], bridge, { profile })).args, '--settings')[0]).permissions;
     for (const r of [`Read(/${root}/private/notes.md)`, `Read(/${root}/private/adapters/**)`, `Read(/${root}/private/skills/other/**)`]) assert.ok(deny.includes(r), `${run} ${r}`);
     const under = deny.filter((r) => r.startsWith(`Read(/${root}/`) && !r.startsWith(`Read(/${bridge}/`));

@@ -111,6 +111,21 @@ const fmtGroups = (groups) => {
   ].join('\n')).join('\n\n');
 };
 
+// A work-run proposal (store.js proposals), as posted to the self-chat.
+const fmtProposal = (p) => [
+  `${p.shadow ? '[sombra] ' : ''}PROPUESTA ${p.id} · ${p.contact}`,
+  `Qué: ${p.what}`,
+  `Por qué: ${p.why}`,
+  `Pasos: ${p.steps}`,
+  `Riesgo: ${p.risk ?? '(no indicado)'}`,
+  `Mensaje al contacto: ${p.message}`,
+  ...(p.files ? [`Archivos: ${p.files}`] : []),
+  '',
+  `Responde /propuesta si ${p.id} para aprobarla o /propuesta no ${p.id} para descartarla.`,
+].join('\n');
+const PROPOSAL_LABEL = { pending: 'pendiente', approved: 'aprobada', rejected: 'descartada' };
+const PROPOSAL_USAGE = 'uso: /propuesta (lista las pendientes), /propuesta si <n> (la aprueba), /propuesta no <n> (la descarta)';
+
 const SECRET_ALERT = 'ALERT · outbound message blocked: it matched a secret pattern. Nothing was sent; check the agent run.';
 
 // health: () => Promise<health results> (see health.js); leaks: (text) => boolean (see secrets.js);
@@ -170,8 +185,8 @@ export function createBridge({
     now: () => clock.now().getTime(), isLocked: () => store.getState().locked, root: workspace?.root,
   });
   const investigations = createInvestigations({
-    agent, parse: (text) => core.parseAgentOutput(text, { idPattern: actions.idPattern }), say, notify, trace, runLog,
-    send: (jid, bubbles) => sendBubbles(jid, bubbles), paused: () => !!store.getState().paused, hasInfra, preflight, log,
+    agent, parse: (text, opts) => core.parseAgentOutput(text, { idPattern: actions.idPattern, ...opts }), say, notify, trace, runLog,
+    send: (jid, bubbles) => sendBubbles(jid, bubbles), paused: () => !!store.getState().paused, hasInfra, preflight, log, onWork: (i, out, run) => workDone(i, out, run),
   });
   const contactOf = (jid) => core.lookupContact(contacts, jid);
   const memoryChatOf = (jid) => (contactOf(jid) ? null : core.lookupContact(memoryChats.list(), jid)); // contacts.json wins
@@ -318,6 +333,7 @@ export function createBridge({
         const r = await investigations.handle(text.slice('/investigar'.length).trim().toLowerCase());
         return r && say(r);
       }
+      if (/^\/propuesta(\s|$)/i.test(text)) return say(proposalCommand(text.slice('/propuesta'.length).trim().toLowerCase()));
       if (/^\/grupos$/i.test(text)) return say(await wa.fetchGroups().then(fmtGroups, (e) => `ERROR /grupos: ${e.message}`));
       // The one self-chat post exempt from the secret guard: the login link carries the portal token on purpose.
       if (/^\/portal$/i.test(text)) {
@@ -464,6 +480,7 @@ export function createBridge({
       const openRequests = requests.open(jid, { shadow: shadowFor(jid) });
       raw = await agent.runReply({ contact, transcript, health: results, topics: recalled, openRequests, onEvent, ...(note && { note }) });
       out = core.parseAgentOutput(raw, { idPattern: actions.idPattern });
+      if (out.ignoredProposals) log(`[${contact.name}] PROPOSE ignorado (${out.ignoredProposals}): solo vale en una corrida de trabajo`);
       // A persona may only REPLY: anything else (handoff, implement, approve) is no reply at all.
       if (persona && (out.handoff || out.implement || out.approve)) out = { bubbles: [], handoff: null, implement: null, approve: null };
     } catch (e) {
@@ -573,6 +590,56 @@ export function createBridge({
       else await say(`HANDOFF · ${via(jid)} · ${contact.name} (cannot trigger implementation)\n${fmtImplement(implement)}`);
     }
     return bubbles.length ? 'sent' : 'no_reply';
+  }
+
+  // A finished work run (investigations.js) of an autonomous contact. It ran read-only: its REPLY goes out like a job's
+  // (deliver: paused, hours, ownerActive; shadow: a draft), its handoff like act()'s, each PROPOSE becomes a pending proposal
+  // for /propuesta. An APPROVE or IMPLEMENT would have an effect, so it is only logged.
+  async function workDone({ n, jid, contact }, out, run) {
+    const { bubbles, handoff } = out;
+    const shadow = shadowFor(jid);
+    const effects = [out.approve && 'APPROVE', out.implement && 'IMPLEMENT'].filter(Boolean);
+    if (effects.length) log(`[${contact.name}] trabajo ${n}: se ignora ${effects.join(' e ')} (corrida de solo lectura)`);
+    if (handoff) {
+      const summary = handoff.fields?.summary || handoff.type;
+      store.addHandoff(jid, { type: handoff.type, blocking: handoff.blocking, summary: handoff.fields?.summary ?? '', at: clock.now().getTime(), shadow });
+      if (handoff.blocking) notify({ title: 'wha-me: necesitas intervenir', message: `${shadow ? '(sombra) ' : ''}${contact.name}: ${summary}`, key: `handoff:${jid}:${handoff.type}:${summary}` });
+    }
+    if (shadow) {
+      if (bubbles.length || handoff) await say(fmtDraft('sombra', jid, contact, { bubbles, handoff, implement: null }));
+    } else {
+      await deliver(jid, contact, bubbles);
+      if (handoff) await say(fmtHandoff(jid, contact, handoff));
+    }
+    for (const b of out.badProposals ?? []) await say(`PROPUESTA inválida · ${contact.name}: ${b.error}; se descartó, no se ejecuta.\n${b.raw}`);
+    for (const f of out.proposals ?? []) {
+      const p = store.addProposal({ jid, contact: contact.name, ...f, status: 'pending', createdAt: clock.now().getTime(), shadow });
+      run.event({ kind: 'proposal', status: 'pending', text: `propuesta ${p.id}: ${p.what}` });
+      await say(fmtProposal(p));
+      notify({ title: 'wha-me: propuesta', message: `${shadow ? '(sombra) ' : ''}propuesta ${p.id} · ${contact.name}: ${p.what}`, key: `proposal:${p.id}` });
+    }
+  }
+
+  // /propuesta <arg> -> reply text.
+  function proposalCommand(arg) {
+    if (arg === '') {
+      const pending = store.getProposals().filter((p) => p.status === 'pending');
+      if (!pending.length) return 'no hay propuestas pendientes';
+      return ['propuestas pendientes:', ...pending.map((p) => `${p.id} · ${p.contact} · ${p.what.split('\n')[0].slice(0, 120)}`)].join('\n');
+    }
+    const m = arg.match(/^(si|sí|no)\s+(\d+)$/);
+    if (!m) return PROPOSAL_USAGE;
+    const id = Number(m[2]);
+    const p = store.getProposals().find((x) => x.id === id);
+    if (!p) return `no hay propuesta ${m[2]}; manda /propuesta para ver las pendientes`;
+    if (p.status !== 'pending') return `la propuesta ${id} ya está ${PROPOSAL_LABEL[p.status]}`;
+    if (m[1] === 'no') {
+      store.setProposalStatus(id, 'rejected');
+      return `listo, descarté la propuesta ${id} (${p.contact})`;
+    }
+    store.setProposalStatus(id, 'approved');
+    // ponytail: approving only marks it; executing an approved proposal is not wired yet.
+    return `propuesta ${id} aprobada; la ejecución todavía no está conectada`;
   }
 
   // false = blocked by the secret guard (nothing sent).

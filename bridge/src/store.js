@@ -19,6 +19,7 @@ export function createStore(dir, { initialState }) {
     : { transcripts: {}, lastManual: {}, sentIds: [], state: initialState(), jobs: [] };
   data.pending ??= {}; // jid -> due time (ms) of a scheduled reply
   data.handoffs ??= {};
+  data.proposals ??= []; // work-run proposals (investigations.js), never pruned: one per action an autonomous contact needs
   const sent = new Set(data.sentIds);
 
   function save() {
@@ -54,5 +55,21 @@ export function createStore(dir, { initialState }) {
     getPending: () => data.pending,
     setPending(jid, dueMs) { data.pending[jid] = dueMs; save(); },
     clearPending(jid) { delete data.pending[jid]; save(); },
+    getProposals: () => data.proposals,
+    // -> the stored proposal, with id = the next number (1, 2, ...).
+    addProposal(p) {
+      const stored = { id: (data.proposals.at(-1)?.id ?? 0) + 1, ...p };
+      data.proposals.push(stored);
+      save();
+      return stored;
+    },
+    // -> the updated proposal, or null for an unknown id.
+    setProposalStatus(id, status) {
+      const p = data.proposals.find((x) => x.id === id);
+      if (!p) return null;
+      p.status = status;
+      save();
+      return p;
+    },
   };
 }

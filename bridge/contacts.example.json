@@ -4,7 +4,8 @@
     "name": "Contacto A",
     "register": "tu",
     "tenant": "demo",
-    "canTriggerImplementation": true
+    "canTriggerImplementation": true,
+    "autonomous": true
   },
   {
     "jid": "120363000000000001@g.us",

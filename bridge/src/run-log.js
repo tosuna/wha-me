@@ -83,7 +83,8 @@ export function createRunLog({
       event: guard('event', (e) => {
         const parent = e.parent ?? null;
         if (e.kind === 'thinking' || e.kind === 'text') q.event.run(id, ++seq, now(), e.kind, null, null, null, null, safe(e.text), null, parent);
-        else if (e.kind === 'approval') q.event.run(id, ++seq, now(), 'approval', null, null, e.status ?? null, null, safe(e.text), null, null); // bridge-side APPROVE outcome
+        // bridge-side APPROVE outcome; a work run's stored proposal
+        else if (e.kind === 'approval' || e.kind === 'proposal') q.event.run(id, ++seq, now(), e.kind, null, null, e.status ?? null, null, safe(e.text), null, null);
         else if (e.kind === 'tool_use') {
           tools.set(e.id, ++seq);
           q.event.run(id, seq, now(), 'tool_use', e.name ?? null, safe(JSON.stringify(e.input ?? null)), 'missing', 0, null, e.id ?? null, parent);

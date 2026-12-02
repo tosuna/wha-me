@@ -206,3 +206,66 @@ test('an APPROVE-looking line inside the IMPLEMENT spec is spec text', () => {
   assert.equal(out.approve, null);
   assert.equal(out.implement.spec, 'APPROVE: REQ-0026');
 });
+
+// --- PROPOSE: an action a work run needs but must not do; honored only with { propose: true } ---
+
+const PROPOSE = ['PROPOSE:', 'what: update the status of record 12 in table orders', 'why: the contact asked to close it',
+  'steps:', '1. UPDATE orders SET status = \'closed\' WHERE id = 12;', '2. check: SELECT status FROM orders WHERE id = 12;',
+  'risk: low; undo with status = \'open\'', 'message: listo, ya quedó cerrado'];
+const withPropose = (...blocks) => ['REPLY:', 'lo preparo', 'HANDOFF:', 'type: action', 'blocking: false', 'summary: cerrar 12', ...blocks.flat(), 'IMPLEMENT: none'].join('\n');
+const work = (text) => parseAgentOutput(text, { propose: true });
+
+test('PROPOSE: a valid multi-line block -> one proposal; the handoff ends where PROPOSE starts', () => {
+  const out = work(withPropose(PROPOSE));
+  assert.deepEqual(out.proposals, [{
+    what: 'update the status of record 12 in table orders', why: 'the contact asked to close it',
+    steps: '1. UPDATE orders SET status = \'closed\' WHERE id = 12;\n2. check: SELECT status FROM orders WHERE id = 12;',
+    risk: 'low; undo with status = \'open\'', message: 'listo, ya quedó cerrado',
+  }]);
+  assert.deepEqual(out.badProposals, []);
+  assert.equal(out.handoff.type, 'action');
+  assert.equal(out.handoff.fields.what, undefined);
+  assert.deepEqual(out.bubbles, ['lo preparo']);
+});
+
+test('PROPOSE: several blocks, optional files, after HANDOFF: none', () => {
+  const second = ['PROPOSE:', 'what: export report A', 'why: requested', 'steps: 1. run query Q', 'message: te lo mando', 'files: report-a.xlsx'];
+  const out = work(['REPLY:', 'va', 'HANDOFF: none', ...PROPOSE, ...second, 'IMPLEMENT: none'].join('\n'));
+  assert.equal(out.handoff, null);
+  assert.equal(out.proposals.length, 2);
+  assert.equal(out.proposals[1].files, 'report-a.xlsx');
+  assert.equal(out.proposals[1].risk, undefined);
+});
+
+test('PROPOSE: malformed blocks are dropped with an error; valid ones are kept', () => {
+  const missing = ['PROPOSE:', 'what: x', 'why: y', 'steps: 1. z']; // no message
+  const inline = ['PROPOSE: do it now'];
+  const stray = ['PROPOSE:', 'hello', 'what: x', 'why: y', 'steps: 1. z', 'message: m'];
+  const dup = ['PROPOSE:', 'what: x', 'what: again', 'why: y', 'steps: 1. z', 'message: m'];
+  const out = work(withPropose(missing, PROPOSE, inline, stray, dup));
+  assert.equal(out.proposals.length, 1);
+  assert.equal(out.badProposals.length, 4);
+  assert.match(out.badProposals[0].error, /message/);
+  assert.match(out.badProposals[1].error, /block/);
+  assert.match(out.badProposals[2].error, /before the first key/);
+  assert.match(out.badProposals[3].error, /repeated/);
+  assert.ok(out.badProposals.every((b) => typeof b.raw === 'string'));
+});
+
+test('PROPOSE before HANDOFF -> malformed output', () => {
+  assert.throws(() => work(['REPLY:', 'va', ...PROPOSE, 'HANDOFF: none', 'IMPLEMENT: none'].join('\n')), /PROPOSE/);
+});
+
+test('PROPOSE outside a work run -> ignored (only counted), never a proposal nor handoff fields', () => {
+  const out = parseAgentOutput(withPropose(PROPOSE, PROPOSE));
+  assert.equal(out.proposals, undefined);
+  assert.equal(out.ignoredProposals, 2);
+  assert.equal(out.handoff.fields.what, undefined);
+  assert.deepEqual(Object.keys(parseAgentOutput('REPLY:\nhola\nHANDOFF: none\nIMPLEMENT: none')), ['bubbles', 'handoff', 'implement', 'approve']);
+});
+
+test('a PROPOSE-looking line inside the IMPLEMENT spec is spec text', () => {
+  const out = work('REPLY: (none)\nHANDOFF: none\nIMPLEMENT:\nsummary: x\nspec:\nPROPOSE:\nwhat: y');
+  assert.deepEqual(out.proposals, []);
+  assert.equal(out.implement.spec, 'PROPOSE:\nwhat: y');
+});
