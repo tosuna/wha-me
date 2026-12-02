@@ -10,6 +10,7 @@ function fake(name, log) {
     onMessage: (cb) => listeners.push(cb),
     sendText: async (jid, text, opts) => { log.push([name, 'send', jid, text, opts]); return `${name}-id`; },
     sendSticker: async (jid) => { log.push([name, 'sticker', jid]); return `${name}-id`; },
+    sendDocument: async (jid, doc) => { log.push([name, 'document', jid, doc.fileName]); return `${name}-id`; },
     sendPresence: async (jid, type) => { log.push([name, 'presence', jid, type]); },
     markRead: async (keys) => { log.push([name, 'read', keys.length]); },
     fetchGroups: async () => ({ [`${name}-g`]: { id: `${name}-g` } }),
@@ -25,11 +26,12 @@ test('router: sends, presence and read receipts go to the transport that owns th
   assert.equal(await r.sendText('tg:42', 'hola', { quoted: 'q' }), 'tg-id');
   assert.equal(await r.sendText('bea@s.whatsapp.net', 'hola'), 'wa-id');
   await r.sendSticker('tg:42', Buffer.alloc(1));
+  await r.sendDocument('bea@s.whatsapp.net', { buffer: Buffer.alloc(1), fileName: 'a.csv', mimetype: 'text/csv' });
   await r.sendPresence('tg:-100555', 'composing');
   await r.markRead([{ remoteJid: 'tg:42', id: 1 }]);
   await r.markRead([{ remoteJid: 'bea@lid', id: 'X' }]);
   assert.deepEqual(log, [
-    ['tg', 'send', 'tg:42', 'hola', { quoted: 'q' }], ['wa', 'send', 'bea@s.whatsapp.net', 'hola', undefined], ['tg', 'sticker', 'tg:42'],
+    ['tg', 'send', 'tg:42', 'hola', { quoted: 'q' }], ['wa', 'send', 'bea@s.whatsapp.net', 'hola', undefined], ['tg', 'sticker', 'tg:42'], ['wa', 'document', 'bea@s.whatsapp.net', 'a.csv'],
     ['tg', 'presence', 'tg:-100555', 'composing'], ['tg', 'read', 1], ['wa', 'read', 1],
   ]);
 });

@@ -96,7 +96,7 @@ Then talk to the bridge from your self-chat:
 | `/simular <contact name>` | You write as that contact in the self-chat and see what the agent would answer and decide; nothing is sent. `/simular fin` ends it. |
 | `/aprender` | Proposes edits to the skill's voice and contact notes from your corrections; `/aprender si` applies, `/aprender no` discards. |
 | `/investigar` | Lists open investigations and work runs; `/investigar si <n>` sends an investigation draft, `/investigar no <n>` discards it, `/investigar <n>` retries one waiting for AWS or failed. |
-| `/propuesta` | Lists pending work-run proposals; `/propuesta si <n>` approves one, `/propuesta no <n>` discards it. Approving only marks it for now: execution is not wired yet. |
+| `/propuesta` | Lists pending and running work-run proposals; `/propuesta <n>` shows one (status, report, files); `/propuesta si <n>` approves and executes it; `/propuesta no <n>` discards it. |
 
 Other scripts in `bridge/package.json`: `portal` (the portal alone), `tunnel` (a Cloudflare quick tunnel to the portal),
 `seed-memory`, `setup:stt`, `login:tg` (see [Telegram](#telegram)).
@@ -140,14 +140,36 @@ A link shares the memory under the WhatsApp contact's identity; unlinking splits
 - `autonomous` (optional): `true` lets the agent serve this contact on its own. A reply run that ends with an `action`,
   `follow-up`, `unknown`, `bug` or `outage` handoff launches, in the background, a READ-ONLY work run instead of an
   investigation (one per chat at a time; same model, effort, 20 min and budget). It reads the transcript, the topic
-  memory, the chat's documents, the code and the database, plus the infra MCP when the tenant has `infra` (then it also
-  needs the AWS session). Its reply goes through normal delivery: sent for a live contact (pause, business hours and your
+  memory, the chat's documents, the code and the database, plus the infra MCP when the tenant has `infra` (it checks the
+  AWS session first; an expired one does not stop it: it runs without the infra MCP, the self-chat says so once and a
+  desktop alert asks for `aws login`). Its `Contact:` prompt line carries `autonomous: true`. Its reply goes through normal delivery: sent for a live contact (pause, business hours and your
   own activity in the chat still apply), a `[sombra]` draft in shadow. It never creates, changes, deletes or sends data
   itself: each action with an effect comes back as a `PROPOSE:` block (after `HANDOFF`, before `IMPLEMENT`) with the keys
   `what`, `why`, `steps`, `message` (required), `risk` and `files` (optional), a value continuing on the following lines.
   Each valid one is saved in `bridge/state/store.json` (it survives a restart) and posted to the self-chat as
   `PROPUESTA <n>`; a malformed one is reported and dropped. `PROPOSE` is ignored outside work runs. Decide with
   `/propuesta si <n>` / `/propuesta no <n>`. Other handoffs (`feature-request`, `approval`, ...) behave as before.
+
+  **Executing a proposal.** `/propuesta si <n>` launches, in the background, an EXECUTION run that carries out exactly the
+  approved plan with your normal tools and credentials (`bypassPermissions`, project and local settings only, cwd the
+  workspace root, GitHub token stripped, 5 USD budget, 60 min). Its prompt holds only the approved proposal and the
+  contact's name and tenant: no transcript, topics or other contact text. It must stop and report instead of improvising,
+  never message anyone, and write every file for the contact into `bridge/state/outbox/<n>/`. It answers
+  `RESULT: done|partial|failed`, `REPORT:` (each step and what it showed), `FILES:` (absolute paths or `none`) and
+  `USER_MESSAGE:` (bubbles or `(none)`). One execution runs at a time: approving another meanwhile is refused (approve it
+  again later). The self-chat gets `EJECUTANDO <n>` (plus a `tail -f` hint) and then `EJECUCIÓN <n> · <contact> · <result>`
+  with the report and files; the result is saved on the proposal. Safety rules:
+  - Only `done` reaches the contact: `USER_MESSAGE` through normal delivery (shadow: a `[sombra]` draft listing the files;
+    pause, hours and your own activity still apply), then each file as a WhatsApp document (Telegram documents are not
+    supported yet). `partial`/`failed` send nothing and raise a desktop alert; a crash, timeout or unreadable output
+    marks it `unknown`.
+  - A file goes out only if it resolves inside its outbox folder (symlinks followed), is a regular file of at most 20 MB
+    and is xlsx, csv, pdf, docx, txt, png or jpg; anything else is dropped and listed. csv/txt text and xlsx rows pass
+    the secret guard first (a match blocks that file and alerts you); pdf, docx and images are not scanned.
+  - Each sent file is saved like a document you sent (`state/media` with its chat index, `[documento: <name>]` in the
+    transcript), so later runs and the topic memory see it.
+  - The effect is real in shadow mode too: only the contact-facing part is a draft.
+  - A proposal still `running` at startup becomes `unknown` and is never re-run: check it by hand.
 
 ### Telegram
 

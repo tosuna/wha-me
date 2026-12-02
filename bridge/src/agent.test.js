@@ -855,10 +855,10 @@ test('runInvestigation rejects for a tenant without infra; the reply run never g
 
 // --- work run (autonomous contacts): the investigation's read-only tool set, infra only when the tenant has it ---
 
-async function workCall(knowledge = KNOWLEDGE, who = contact) {
+async function workCall(knowledge = KNOWLEDGE, who = contact, extra = {}) {
   const { spawn, calls } = fakeSpawn(RESULT('REPLY:\nhola'));
   const agent = createAgent({ profile: PROFILE, workspace: WORKSPACE, knowledge, spawn, readFile });
-  const out = await agent.runWork({ contact: who, transcript: [{ author: 'CONTACTO', text: 'ciérralo', at: 0 }], health: [], topics: [], handoff: { ...HANDOFF, type: 'action' } });
+  const out = await agent.runWork({ contact: who, transcript: [{ author: 'CONTACTO', text: 'ciérralo', at: 0 }], health: [], topics: [], handoff: { ...HANDOFF, type: 'action' }, ...extra });
   return { out, ...calls[0] };
 }
 
@@ -1017,4 +1017,62 @@ test('reply runs cannot read the checkout beside the path to the configured skil
     const under = deny.filter((r) => r.startsWith(`Read(/${root}/`) && !r.startsWith(`Read(/${bridge}/`));
     assert.equal(under.length, 3, `${run}: nothing else (the skill, bridge/src, config/, skills/ stay readable): ${under}`);
   }
+});
+
+test('runExecution: bypassPermissions, own settings only, budget, no GitHub token, and only the approved proposal in the prompt', async () => {
+  const { spawn, calls } = fakeSpawn(RESULT('RESULT: done'));
+  const agent = createAgent({ profile: PROFILE, workspace: WORKSPACE, knowledge: KNOWLEDGE, spawn, readFile });
+  const proposal = {
+    id: 7, jid: contact.jid, contact: 'Bea', what: 'close record 12', why: 'the contact asked', steps: '1. UPDATE orders SET state = 2 WHERE id = 12;',
+    risk: 'low', message: 'done, it is closed', files: 'report.csv', status: 'running', createdAt: 0, shadow: false,
+  };
+  const ac = new AbortController();
+  process.env.GH_TOKEN = 'LEAK_ME';
+  process.env.GITHUB_TOKEN = 'LEAK_ME_TOO';
+  let out;
+  try {
+    // The canary lives only in the chat transcript: even if a caller passes it, an execution run never sees it.
+    out = await agent.runExecution({ contact, proposal, outbox: '/tmp/outbox/7', signal: ac.signal, transcript: [{ author: 'CONTACTO', text: 'CANARY_TRANSCRIPT_42', at: 0 }] });
+  } finally {
+    delete process.env.GH_TOKEN;
+    delete process.env.GITHUB_TOKEN;
+  }
+  assert.equal(out, 'RESULT: done');
+  const { args, opts } = calls[0];
+  const prompt = args[1];
+  assert.deepEqual(after(args, '--permission-mode'), ['bypassPermissions']);
+  assert.deepEqual(after(args, '--setting-sources'), ['project,local']);
+  assert.deepEqual(after(args, '--max-budget-usd'), ['5']);
+  assert.deepEqual(after(args, '--add-dir'), ['/tmp/outbox/7']);
+  assert.ok(!args.includes('--restricted'));
+  assert.equal(opts.env.GH_TOKEN, undefined);
+  assert.equal(opts.env.GITHUB_TOKEN, undefined);
+  assert.equal(opts.cwd, '/home/alex/work');
+  assert.equal(opts.signal, ac.signal);
+  for (const v of ['close record 12', 'the contact asked', 'UPDATE orders SET state = 2', 'done, it is closed', 'report.csv', '/tmp/outbox/7', '"tenant":"demo"', '"name":"Bea"']) assert.ok(prompt.includes(v), v);
+  assert.ok(!prompt.includes('CANARY_TRANSCRIPT_42'));
+  assert.match(prompt, /do not improvise/i);
+  assert.match(prompt, /never message or contact anyone/i);
+  assert.match(prompt, /RESULT: done\|partial\|failed/);
+  assert.match(prompt, /FILES:/);
+  assert.match(prompt, /USER_MESSAGE:/);
+});
+
+test('runWork with infra: false (AWS expired): the tenant infra is left out, like a tenant without infra', async () => {
+  const { args } = await workCall({ ...KNOWLEDGE, tenants: { ...KNOWLEDGE.tenants, demo: { ...KNOWLEDGE.tenants.demo, infra: INFRA } } }, contact, { infra: false });
+  assert.deepEqual(Object.keys(mcpServersOf(args)), ['codegraph', 'acme-db']);
+  const { permissions } = JSON.parse(after(args, '--settings')[0]);
+  assert.deepEqual(permissions.allow.sort(), ['mcp__codegraph__codegraph_explore', ...ACME_DB_TOOLS].sort());
+  assert.doesNotMatch(args[1], /CREDENCIAL_VENCIDA|infra MCP/);
+});
+
+test('Contact meta line: autonomous: true only for an autonomous contact; other contacts keep the same line', async () => {
+  const contactLine = (args) => args[1].split('\n').find((l) => l.startsWith('Contact: '));
+  const { args: plain } = await workCall();
+  const { args: auto } = await workCall(KNOWLEDGE, { ...contact, autonomous: true });
+  const { args: off } = await workCall(KNOWLEDGE, { ...contact, autonomous: false });
+  assert.doesNotMatch(contactLine(plain), /autonomous/);
+  assert.equal(contactLine(off), contactLine(plain));
+  assert.equal(JSON.parse(contactLine(auto).slice('Contact: '.length)).autonomous, true);
+  assert.equal(contactLine(auto), contactLine(plain).replace(/}$/, ',"autonomous":true}'));
 });

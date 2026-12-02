@@ -33,15 +33,20 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
 
   async function launch(i) {
     i.state = 'running';
-    // A work run of a tenant without infra reads no AWS, so it needs no session.
+    i.noInfra = false;
+    const { n, jid, contact } = i;
+    // A work run of a tenant without infra reads no AWS, so it needs no session. With an expired session a work run goes on
+    // without the infra MCP (it still answers from code and DB); an investigation needs infra, so it waits.
     if (!i.work || hasInfra(i.contact)) {
       try {
         await preflight();
       } catch (e) {
-        return waitForAws(i, firstLine(e));
+        if (!i.work) return waitForAws(i, firstLine(e));
+        i.noInfra = true;
+        notify({ title: 'wha-me', message: 'AWS vencido: trabajo sin infraestructura', key: 'work-aws' });
+        await say(`TRABAJO ${n} · ${contact.name}: la sesión de AWS se venció (${firstLine(e)}); sigue sin las herramientas de infraestructura. Corre \`aws login\` en la Mac para recuperarlas.`);
       }
     }
-    const { n, jid, contact } = i;
     const [verb, mode] = i.work ? ['TRABAJANDO', 'trabajo'] : ['INVESTIGANDO', 'investiga'];
     await say(`${verb} ${n} · ${contact.name} (${String(i.handoff.fields?.summary || i.handoff.type).slice(0, 120)}). Lo ves en vivo con: tail -f ~/Library/Logs/wha-me.log | grep "${mode} ${contact.name}"`);
     const t = trace.turn({ mode, contact, jid });
@@ -50,7 +55,7 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
     let out;
     try {
       const onEvent = (e) => { t.event(e); run.event(e); };
-      r = await agent[i.work ? 'runWork' : 'runInvestigation']({ contact, transcript: i.transcript, health: i.health, topics: i.topics, handoff: i.handoff, onEvent });
+      r = await agent[i.work ? 'runWork' : 'runInvestigation']({ contact, transcript: i.transcript, health: i.health, topics: i.topics, handoff: i.handoff, onEvent, ...(i.noInfra && { infra: false }) });
       out = parse(r.result, { propose: !!i.work });
     } catch (e) {
       t.decision({ error: e });

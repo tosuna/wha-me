@@ -18,6 +18,7 @@ const REPLY_TIMEOUT = 5 * 60 * 1000;
 const JOB_TIMEOUT = 90 * 60 * 1000;
 const SIM_JOB_TIMEOUT = 30 * 60 * 1000;
 const INVESTIGATION_TIMEOUT = 20 * 60 * 1000;
+const EXECUTION_TIMEOUT = 60 * 60 * 1000;
 
 // Absolute path of `name` on PATH, else `fallback` (the bridge may run with a minimal PATH).
 export const resolveBin = (name, fallback) =>
@@ -136,20 +137,22 @@ export const PIPELINE_SETTINGS = {
 const strippedEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !SIM_JOB_STRIP_ENV.test(k)));
 
 // Groups also say who the agent may answer (respondTo names, never their jids) and who triggered the run.
-// channel: where the chat lives (whatsapp | telegram), from the contact's jid.
-const meta = ({ jid, name, register, tenant, canTriggerImplementation, autoApprove, user_id, type, respondTo }, transcript = []) =>
+// channel: where the chat lives (whatsapp | telegram), from the contact's jid. autonomous: only when set, so other contacts'
+// lines stay as they were.
+const meta = ({ jid, name, register, tenant, canTriggerImplementation, autoApprove, user_id, type, respondTo, autonomous }, transcript = []) =>
   JSON.stringify({
     name, register, tenant, canTriggerImplementation, autoApprove, user_id, channel: channelOf(jid),
     ...(type === 'group' && {
       chat: 'group', respondTo: (respondTo ?? []).map((m) => m.name), triggeredBy: transcript.findLast((e) => e.respondTo)?.author ?? null,
     }),
+    ...(autonomous && { autonomous: true }),
   });
 
 // Contact text must not be able to close or open our delimited blocks.
 // Repeats until stable: one pass over `</trans</transcript>cript>` would leave a working `</transcript>`.
 const stripTags = (s) => {
   let out = String(s);
-  for (let prev; prev !== out;) [prev, out] = [out, out.replace(/<\s*\/?\s*(transcript|health|topics|requests|note|handoff)\b[^>]*>/gi, '')];
+  for (let prev; prev !== out;) [prev, out] = [out, out.replace(/<\s*\/?\s*(transcript|health|topics|requests|note|handoff|proposal)\b[^>]*>/gi, '')];
   return out;
 };
 const at = (e) => (e.at ? new Date(e.at).toISOString() : null);
@@ -325,6 +328,28 @@ const jobPrompt = (skill, contact, implement, root) => [
   'Answer strictly in the job output format (RESULT / REPORT / USER_MESSAGE), nothing else.',
 ].join('\n');
 
+// An approved proposal (store.js) carried out: only the fields the owner approved and who the contact is; no transcript,
+// topics or other contact text. Generic on purpose: the workspace's project settings carry the domain knowledge.
+const executionPrompt = (contact, p, outbox) => [
+  'EXECUTION RUN. The owner approved the plan inside <proposal>. Execute exactly these approved steps, in order.',
+  `Contact: ${JSON.stringify({ name: contact.name, tenant: contact.tenant ?? null })}`,
+  '<proposal>',
+  stripTags(JSON.stringify({ what: p.what, why: p.why, steps: p.steps, risk: p.risk ?? null, message: p.message, files: p.files ?? null })),
+  '</proposal>',
+  'Rules:',
+  '- If a step cannot be done as written, or needs anything outside the plan, stop and report it; do not improvise.',
+  '- Never message or contact anyone (no chat, email, ticket or notification); the bridge delivers your USER_MESSAGE.',
+  `- Write every file meant for the contact into ${outbox} (nothing else goes there). Allowed: xlsx, csv, pdf, docx, txt, png, jpg.`,
+  'Answer only in this execution format, nothing else:',
+  'RESULT: done|partial|failed',
+  'REPORT:',
+  '<each step: what you ran and what it showed>',
+  'FILES:',
+  `<one absolute path under ${outbox} per line, or "FILES: none">`,
+  'USER_MESSAGE:',
+  '<the approved message for the contact, bubbles separated by "---" lines; keep its wording, language and tone, changing only numbers or facts to match the real results; "(none)" if nothing>',
+].join('\n');
+
 // Contacts whose tenant has no knowledge.tenants entry: no extra MCP server, tool or prompt line.
 const NO_TENANT = { mcpServers: {}, allowedTools: [], replyHints: [] };
 
@@ -491,8 +516,9 @@ export function createAgent({
   ];
 
   // Investigation (work false): needs the tenant's infra; its REPLY is a draft. Work run: infra only if the tenant has it.
-  function deepRun({ contact, transcript, health, topics, handoff, onEvent, signal }, work) {
-    const tenant = tenantOf(contact);
+  // infra: false drops the tenant's infra (a work run while the AWS session is expired, investigations.js).
+  function deepRun({ contact, transcript, health, topics, handoff, onEvent, signal, infra: useInfra = true }, work) {
+    const tenant = useInfra ? tenantOf(contact) : { ...tenantOf(contact), infra: undefined };
     if (!work && !tenant.infra) return Promise.reject(new Error(`tenant ${contact.tenant} has no infra config`));
     return withDocs({ contact, transcript, topics }, (docs) => {
       const [base] = skillRun({ contact, transcript, health, topics, docs });
@@ -540,6 +566,13 @@ export function createAgent({
     runJob({ contact, implement, onEvent }) {
       return run(jobPrompt(profile.skill.name, contact, implement, workspace.root), ['--permission-mode', 'bypassPermissions', '--thinking-display', 'summarized', ...OWN_SETTINGS_ONLY], JOB_TIMEOUT, workspace.root, { ...process.env, GH_TOKEN: ghToken() }, replyOut(onEvent))
         .then((t) => t.result);
+    },
+    // An owner-approved proposal (bridge.js): the job's mechanics (bypassPermissions, own settings only, cwd the workspace root)
+    // with the owner's credentials minus GitHub's, a budget cap and the outbox as the one extra dir. Resolves the result text.
+    runExecution({ contact, proposal, outbox, onEvent, signal }) {
+      const { GH_TOKEN, GITHUB_TOKEN, ...env } = process.env;
+      const args = ['--permission-mode', 'bypassPermissions', '--thinking-display', 'summarized', ...OWN_SETTINGS_ONLY, '--max-budget-usd', '5', '--add-dir', outbox];
+      return run(executionPrompt(contact, proposal, outbox), args, EXECUTION_TIMEOUT, workspace.root, env, replyOut(onEvent), signal).then((t) => t.result);
     },
     // The real job run, sandboxed and without credentials; resolves the parsed trace (see parseStreamJson).
     runJobSim({ contact, implement, onCalls = () => {}, onEvent, signal }) {

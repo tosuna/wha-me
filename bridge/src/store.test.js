@@ -89,4 +89,8 @@ test('proposals: incrementing ids, status changes, persisted across instances', 
   const b = createStore(dir, { initialState });
   assert.deepEqual(b.getProposals().map((p) => [p.id, p.what, p.status]), [[1, 'x', 'approved'], [2, 'y', 'pending']]);
   assert.equal(b.addProposal({ what: 'z' }).id, 3);
+  // An execution's result fields, persisted.
+  assert.deepEqual(b.updateProposal(2, { status: 'done', report: 'r', files: ['a.csv'], finishedAt: 5 }), { id: 2, jid: 'c', contact: 'Bea', what: 'y', status: 'done', report: 'r', files: ['a.csv'], finishedAt: 5 });
+  assert.equal(b.updateProposal(9, { status: 'done' }), null);
+  assert.equal(createStore(dir, { initialState }).getProposals()[1].report, 'r');
 });

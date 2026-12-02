@@ -1,3 +1,5 @@
+import { mkdir, readFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { none as noActions, reviewHint } from './actions.js';
 import { createConsoleTrace } from './console-trace.js';
 import { linkGroupOf } from './contact-links.js';
@@ -5,6 +7,7 @@ import { isPersona, lookupContact, respondToOf } from './core/allowlist.js';
 import { CHANNEL_LABEL, channelOf } from './core/channel.js';
 import { noFeedback } from './feedback.js';
 import { createInvestigations } from './investigations.js';
+import { fileLeaks, pickFiles } from './outbox.js';
 import { noRequests } from './requests.js';
 import { noRunLog } from './run-log.js';
 import { createSim } from './sim.js';
@@ -123,8 +126,19 @@ const fmtProposal = (p) => [
   '',
   `Responde /propuesta si ${p.id} para aprobarla o /propuesta no ${p.id} para descartarla.`,
 ].join('\n');
-const PROPOSAL_LABEL = { pending: 'pendiente', approved: 'aprobada', rejected: 'descartada' };
-const PROPOSAL_USAGE = 'uso: /propuesta (lista las pendientes), /propuesta si <n> (la aprueba), /propuesta no <n> (la descarta)';
+const PROPOSAL_LABEL = {
+  pending: 'pendiente', approved: 'aprobada', rejected: 'descartada', running: 'en ejecución', done: 'ejecutada', partial: 'ejecutada a medias',
+  failed: 'fallida', unknown: 'en estado desconocido',
+};
+const PROPOSAL_USAGE = 'uso: /propuesta (lista las pendientes), /propuesta <n> (su estado), /propuesta si <n> (la aprueba y la ejecuta), /propuesta no <n> (la descarta)';
+const fileNames = (paths) => (paths?.length ? paths.map((f) => basename(f)).join(', ') : '(ninguno)');
+// /propuesta <n> of a proposal no longer pending.
+const fmtProposalStatus = (p) => [
+  `PROPUESTA ${p.id} · ${p.contact} · ${PROPOSAL_LABEL[p.status] ?? p.status}`,
+  `Qué: ${p.what}`,
+  ...(p.report ? [`Reporte:\n${p.report}`] : []),
+  ...(p.outputFiles ? [`Archivos: ${fileNames(p.outputFiles)}`] : []),
+].join('\n');
 
 const SECRET_ALERT = 'ALERT · outbound message blocked: it matched a secret pattern. Nothing was sent; check the agent run.';
 
@@ -145,12 +159,14 @@ const SECRET_ALERT = 'ALERT · outbound message blocked: it matched a secret pat
 // hasInfra(contact): its tenant has knowledge.tenants.<t>.infra (investigations.js); preflight: the AWS credential check.
 // log: short console lines (group silences, unknown group members).
 // profile: the owner (config profile): tag is the persisted author of the owner's messages, tag.toLowerCase() their person key.
-// workspace: config workspace (its root is trimmed from /simular trace paths).
+// workspace: config workspace (its root is trimmed from /simular trace paths; an execution run's cwd).
+// outboxDir: state/outbox, where an execution run writes the contact's files (<dir>/<proposal id>/, see outbox.js).
+// saveDocument: media-store.js save, so a file sent to a contact is recorded like the owner's own document.
 export function createBridge({
   profile, workspace, wa, store, agent, clock, contacts, selfJid, core, health, leaks, topics, archivist, memoryChats = { list: () => [] }, contactLinks = { list: () => [] }, seenChats = { record() {} }, trace = createConsoleTrace({ log: () => {} }), notify = () => {}, runLog = noRunLog,
   actions = noActions(), feedback = noFeedback,
   learner = { handle: async () => 'aprendizaje no configurado' }, portalLink = () => null, requests = noRequests, stageLock = (fn) => fn(), log = console.log,
-  hasInfra = () => false, preflight,
+  hasInfra = () => false, preflight, outboxDir, saveDocument = async () => null,
 }) {
   const OWNER = profile.tag;
   const ownerKey = OWNER.toLowerCase();
@@ -170,6 +186,7 @@ export function createBridge({
   const strangers = new Set(); // group members already logged as not in respondTo
   const notes = new Map(); // jid -> the owner's note (portal "Pedir info") for the next reply run, used once
   let jobRunning = false;
+  let executing = null; // { id, done: Promise } of the one execution run in flight
 
   // Every self-chat message passes the secret guard too (say). Its id is recorded so an echo is never read as the owner's input.
   const post = (text) => wa.sendText(selfJid, text)
@@ -432,6 +449,11 @@ export function createBridge({
 
   async function restorePending() {
     const now = clock.now().getTime();
+    // An execution cut by a restart may have run in part: never re-run, the owner checks by hand.
+    for (const p of store.getProposals().filter((x) => x.status === 'running')) {
+      store.updateProposal(p.id, { status: 'unknown', finishedAt: now });
+      await say(`EJECUCIÓN ${p.id} quedó en estado desconocido tras un reinicio; revisa a mano`);
+    }
     const names = [];
     for (const [jid, due] of Object.entries(store.getPending())) {
       const contact = contactOf(jid);
@@ -623,23 +645,101 @@ export function createBridge({
   // /propuesta <arg> -> reply text.
   function proposalCommand(arg) {
     if (arg === '') {
-      const pending = store.getProposals().filter((p) => p.status === 'pending');
-      if (!pending.length) return 'no hay propuestas pendientes';
-      return ['propuestas pendientes:', ...pending.map((p) => `${p.id} · ${p.contact} · ${p.what.split('\n')[0].slice(0, 120)}`)].join('\n');
+      const open = store.getProposals().filter((p) => p.status === 'pending' || p.status === 'running');
+      if (!open.length) return 'no hay propuestas pendientes';
+      return ['propuestas pendientes:', ...open.map((p) => `${p.id} · ${p.contact} · ${p.what.split('\n')[0].slice(0, 120)}${p.status === 'running' ? ' · en ejecución' : ''}`)].join('\n');
     }
-    const m = arg.match(/^(si|sí|no)\s+(\d+)$/);
+    const m = arg.match(/^(?:(si|sí|no)\s+)?(\d+)$/);
     if (!m) return PROPOSAL_USAGE;
     const id = Number(m[2]);
     const p = store.getProposals().find((x) => x.id === id);
     if (!p) return `no hay propuesta ${m[2]}; manda /propuesta para ver las pendientes`;
-    if (p.status !== 'pending') return `la propuesta ${id} ya está ${PROPOSAL_LABEL[p.status]}`;
+    if (!m[1]) return p.status === 'pending' ? fmtProposal(p) : fmtProposalStatus(p);
+    if (p.status !== 'pending') return `la propuesta ${id} ya está ${PROPOSAL_LABEL[p.status] ?? p.status}`;
     if (m[1] === 'no') {
       store.setProposalStatus(id, 'rejected');
       return `listo, descarté la propuesta ${id} (${p.contact})`;
     }
-    store.setProposalStatus(id, 'approved');
-    // ponytail: approving only marks it; executing an approved proposal is not wired yet.
-    return `propuesta ${id} aprobada; la ejecución todavía no está conectada`;
+    // ponytail: one execution in the whole bridge and no queue; the owner approves the next one again when it ends.
+    if (executing) return `ya hay una ejecución en curso (propuesta ${executing.id}); vuelve a aprobar la ${id} cuando termine`;
+    store.setProposalStatus(id, 'running');
+    const contact = contactOf(p.jid) ?? { jid: p.jid, name: p.contact };
+    const shadow = shadowFor(p.jid);
+    const run = { id };
+    run.done = execute(p, contact).catch((e) => {
+      // Still running = it broke before or during the run: unknown, never retried. After it, the result already stands.
+      if (store.getProposals().find((x) => x.id === id)?.status === 'running') store.updateProposal(id, { status: 'unknown', report: e.message, finishedAt: clock.now().getTime() });
+      return say(`ERROR ejecución ${id} · ${contact.name}\n${e.message}`);
+    }).finally(() => { executing = null; });
+    executing = run;
+    return [
+      `${shadow ? '[sombra] ' : ''}EJECUTANDO ${id} · ${contact.name}: ${p.what.split('\n')[0].slice(0, 120)}`,
+      ...(shadow ? ['El efecto es real; lo que va al contacto queda como borrador.'] : []),
+      `Lo ves en vivo con: tail -f ~/Library/Logs/wha-me.log | grep "ejecuta ${contact.name}"`,
+    ].join('\n');
+  }
+
+  // An approved proposal carried out (agent.js runExecution) with the owner's tools. Only RESULT done reaches the contact:
+  // USER_MESSAGE through deliver() (shadow: a draft) and the outbox files that pass confinement and the secret guard.
+  async function execute(p, contact) {
+    const { id, jid } = p;
+    const outbox = join(outboxDir, String(id));
+    await mkdir(outbox, { recursive: true, mode: 0o700 });
+    const t = trace.turn({ mode: 'ejecuta', contact, jid });
+    const run = runLog.start({ kind: 'execution', mode: 'real', contact, jid });
+    let raw;
+    let out;
+    try {
+      const onEvent = (e) => { t.event(e); run.event(e); };
+      raw = await agent.runExecution({ contact, proposal: p, outbox, onEvent });
+      out = core.parseExecutionOutput(raw);
+    } catch (e) {
+      // Timeout, crash or unreadable output: the plan may have run in part. Never retried.
+      t.decision({ error: e });
+      run.fail(e);
+      store.updateProposal(id, { status: 'unknown', report: e.message, finishedAt: clock.now().getTime() });
+      notify({ title: 'wha-me: ejecución', message: `propuesta ${id} · ${contact.name} · unknown: ${e.message.slice(0, 200)}`, key: `execution:${id}` });
+      return say(`EJECUCIÓN ${id} · ${contact.name} · unknown\n${e.message}\nRevisa a mano: pudo haber hecho cambios.`);
+    }
+    t.decision(out);
+    const { files, dropped } = pickFiles(outbox, out.files);
+    store.updateProposal(id, { status: out.result, report: out.report, outputFiles: files.map((f) => f.path), finishedAt: clock.now().getTime() });
+    run.finish({ result: raw, decision: out, outcome: out.result });
+    await say([
+      `EJECUCIÓN ${id} · ${contact.name} · ${out.result}`, out.report, `Archivos: ${fileNames(files.map((f) => f.path))}`,
+      ...(dropped.length ? ['Descartados:', ...dropped.map((d) => `${d.path} (${d.reason})`)] : []),
+    ].join('\n'));
+    if (out.result !== 'done') {
+      notify({ title: 'wha-me: ejecución', message: `propuesta ${id} · ${contact.name} · ${out.result}: ${out.report.slice(0, 200)}`, key: `execution:${id}` });
+      return;
+    }
+    const clean = [];
+    for (const f of files) {
+      if (await fileLeaks(f, leaks)) await say(`${SECRET_ALERT}\nArchivo: ${f.name} · To: ${contact.name}`);
+      else clean.push(f);
+    }
+    if (shadowFor(jid)) {
+      if (out.bubbles.length || clean.length) {
+        const draft = fmtDraft('sombra', jid, contact, { bubbles: out.bubbles });
+        await say(clean.length ? `${draft}\n\nArchivos: ${clean.map((f) => f.name).join(', ')}` : draft);
+      }
+      return;
+    }
+    await deliver(jid, contact, out.bubbles, clean);
+  }
+
+  // An outbox file to the contact, then recorded like a document the owner sent: media store (chat index) + transcript line.
+  async function sendFile(jid, contact, f) {
+    try {
+      const buffer = await readFile(f.path);
+      const msgId = await wa.sendDocument(jid, { buffer, fileName: f.name, mimetype: f.mimetype });
+      store.addSentId(msgId);
+      const at = clock.now().getTime();
+      await saveDocument({ id: msgId, fileName: f.name, at, buf: buffer, chat: jid });
+      append(jid, { author: OWNER, text: `[documento: ${f.name}]`, at });
+    } catch (e) {
+      await say(`no envié ${f.name} a ${contact.name}: ${e.message}`);
+    }
   }
 
   // false = blocked by the secret guard (nothing sent).
@@ -781,17 +881,23 @@ export function createBridge({
     if (ok) await deliver(job.jid, contact, bubbles);
   }
 
-  async function deliver(jid, contact, bubbles) {
-    if (!bubbles?.length) return;
+  // files: an execution's outbox files ({ path, name, mimetype }), sent after the bubbles (none if those were blocked).
+  async function deliver(jid, contact, bubbles, files = []) {
+    if (!bubbles?.length && !files.length) return;
     const st = store.getState();
     // Held for the owner to send themselves; ownerActive = they are handling the chat right now.
-    if (shadowFor(jid) || st.paused || ownerActive(jid)) return say([`[no enviado · ${via(jid)}] → ${contact.name}:`, ...bubbles].join('\n\n'));
+    if (shadowFor(jid) || st.paused || ownerActive(jid)) {
+      return say([`[no enviado · ${via(jid)}] → ${contact.name}:`, ...bubbles, ...(files.length ? [`Archivos: ${files.map((f) => f.path).join(', ')}`] : [])].join('\n\n'));
+    }
     if (!inHours(jid)) {
-      clock.setTimer(() => deliver(jid, contact, bubbles).catch((e) => say(`ERROR deliver · ${contact.name}\n${e.message}`)), msUntilOpening());
+      clock.setTimer(() => deliver(jid, contact, bubbles, files).catch((e) => say(`ERROR deliver · ${contact.name}\n${e.message}`)), msUntilOpening());
       return;
     }
-    await sendBubbles(jid, bubbles);
+    if (!(await sendBubbles(jid, bubbles))) return;
+    for (const f of files) await sendFile(jid, contact, f);
   }
 
-  return { handleMessage, processQueue, restorePending, sendManual, sendManualSticker, askContact, say, catchUpArchive, simActive: () => sim.active() };
+  return { handleMessage, processQueue, restorePending, sendManual, sendManualSticker, askContact, say, catchUpArchive, simActive: () => sim.active(),
+    // Resolves once the execution in flight (if any) has finished; for tests and a clean shutdown.
+    executionIdle: () => executing?.done ?? Promise.resolve() };
 }
