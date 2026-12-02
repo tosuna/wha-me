@@ -269,6 +269,13 @@ your skill (e.g. the rest of `private/`). For files saved before this existed, r
 it writes the missing sidecars and links each file to its chat from `state/history/`, skipping (and printing) any
 ambiguous name.
 
+Documents follow the topic memory's discretion rule. When the archivist stores a fact from a document message (or one
+that cites document messages of the same batch by number), the bridge links that fact to the file indexed for that same
+chat; the model never names a file. A run gets a document from another chat exactly when a linked fact is recalled as
+mentionable there, in the same temporary folder, tagged in `<topics>`. The same `doc-text` command also links facts
+archived before this existed: a fact of the same chat with the document's exact time, or naming it within 12 hours
+after it; a fact matching several documents, or a document matching facts in several topics, is printed and skipped.
+
 All of them are in `.gitignore`. **Never commit them.** Keep your config and your skill outside the repo (point `WHA_ME_CONFIG` and
 `profile.skill.dir` at them), or under `private/`; never publish them.
 

@@ -121,3 +121,11 @@ export function pruneOldDays({ dir, days = 10, now = Date.now() }) {
   }
   for (const e of entries) if (e.isDirectory() && DAY_DIR.test(e.name) && e.name < cutoff) rmSync(join(dir, e.name), { recursive: true, force: true });
 }
+
+// Every document index.jsonl records under dir: [{ file: <day>/<file>, name, chat, at }] (topics.js backfillDocs).
+// ponytail: name = the file name after its "<msgId>-" prefix (message ids carry no dash), i.e. safeFileName of the sent name.
+export function indexedDocs(dir) {
+  let days = [];
+  try { days = readdirSync(dir).filter((d) => DAY_DIR.test(d)).sort(); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  return days.flatMap((day) => readIndex(join(dir, day)).map((e) => ({ file: `${day}/${e.file}`, name: e.file.slice(e.file.indexOf('-') + 1), chat: e.chat, at: e.at })));
+}

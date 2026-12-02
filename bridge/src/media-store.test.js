@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import ExcelJS from 'exceljs';
-import { createMediaStore, findSaved, indexHistory, pruneOldDays, safeFileName } from './media-store.js';
+import { createMediaStore, findSaved, indexedDocs, indexHistory, pruneOldDays, safeFileName } from './media-store.js';
 
 const AT = Date.UTC(2026, 9, 15, 18); // midday in Mexico: 2026-10-15 in any American timezone
 
@@ -133,4 +133,13 @@ test('indexHistory: backfills index.jsonl from state/history, skipping and print
   assert.deepEqual(index(dir), [{ file: 'D1-d.csv', chat: X, at: AT }, { file: 'A1-a.csv', chat: X, at: AT }, { file: 'E1-e.xlsx', chat: X, at: AT }]);
   assert.ok(logs.some((l) => l.includes('dup.csv')) && logs.some((l) => l.includes('shared.csv')), logs.join('\n'));
   assert.equal(indexHistory({ dir, historyDir: history, log: () => {} }), 0, 'idempotent');
+});
+
+test('indexedDocs lists every indexed document as { file: <day>/<file>, name, chat, at }; other folders are ignored', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'media-idx-'));
+  for (const day of ['2026-10-01', '2026-10-02', 'otra']) mkdirSync(join(dir, day));
+  writeFileSync(join(dir, '2026-10-01', 'index.jsonl'), `${JSON.stringify({ file: 'A1-lista sedes.xlsx', chat: 'c@s.whatsapp.net', at: 1 })}\n`);
+  writeFileSync(join(dir, 'otra', 'index.jsonl'), `${JSON.stringify({ file: 'B-x.csv', chat: 'c', at: 2 })}\n`);
+  assert.deepEqual(indexedDocs(dir), [{ file: '2026-10-01/A1-lista sedes.xlsx', name: 'lista sedes.xlsx', chat: 'c@s.whatsapp.net', at: 1 }]);
+  assert.deepEqual(indexedDocs(join(dir, 'missing')), []);
 });

@@ -42,7 +42,8 @@ const prompt = ({ profile, chat, entries, knownPeople, visible }) => [
   'Every op cites in "msg" the number of the message it comes from; who said it and when come from that message, not from you.',
   'Ops:',
   '{"op":"new_topic","ref":"n1","title":"...","msg":<n>} (later ops in this answer may use "topic":"n1")',
-  '{"op":"add_fact","topic":<id or ref>,"text":"...","msg":<n>}',
+  '{"op":"add_fact","topic":<id or ref>,"text":"...","msg":<n>,"docs":[<n>, ...]} ("docs" optional: the numbers of the "[documento: ...]"',
+  'messages this fact is about, when they are not the cited message itself; a fact citing a document message gets it anyway)',
   '{"op":"add_participant","topic":<id or ref>,"person":"<key or name>","msg":<n>}',
   '{"op":"close_topic","topic":<id>,"msg":<n>} / {"op":"reopen_topic","topic":<id>,"msg":<n>}',
 ].join('\n');
@@ -58,7 +59,7 @@ const OPS_SCHEMA = {
         properties: {
           op: { enum: ['new_topic', 'add_fact', 'add_participant', 'close_topic', 'reopen_topic'] },
           ref: { type: 'string' }, title: { type: 'string' }, topic: { anyOf: [{ type: 'integer' }, { type: 'string' }] },
-          text: { type: 'string' }, person: { type: 'string' }, msg: { type: 'integer' },
+          text: { type: 'string' }, person: { type: 'string' }, msg: { type: 'integer' }, docs: { type: 'array', items: { type: 'integer' } },
         },
       },
     },

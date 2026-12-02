@@ -81,6 +81,7 @@ test('prompt: numbered messages wrapped in <messages>, closing tags stripped; on
   assert.match(p, /Viejo asunto/); // this chat's topic
   assert.doesNotMatch(p, /Asunto ajeno/); // another chat's topic nobody here is in
   assert.doesNotMatch(p, /said_by/);
+  assert.match(p, /"docs":\[<n>/); // add_fact may cite document messages by number, never by name or path
 });
 
 test('contact X cannot join #312 nor speak as Alex through the archivist', async () => {
@@ -143,6 +144,7 @@ test('claudeRunner: haiku, restricted, no tools, no MCP, json output + --json-sc
   assert.equal(flag('--output-format'), 'json');
   assert.equal(flag('--tools'), '');
   assert.deepEqual(JSON.parse(flag('--json-schema')).required, ['ops']);
+  assert.deepEqual(JSON.parse(flag('--json-schema')).properties.ops.items.properties.docs, { type: 'array', items: { type: 'integer' } }); // message indexes only
   assert.deepEqual(JSON.parse(flag('--mcp-config')), { mcpServers: {} });
   assert.ok(args.includes('--restricted') && args.includes('--strict-mcp-config'));
   assert.equal(opts.cwd, tmpdir());

@@ -200,12 +200,21 @@ export async function ensureSidecar(path, {
 
 // Backfill: `npm run doc-text [dir]` writes the missing sidecars under dir (default state/media) and records which chat
 // each older file belongs to from <dir>/../history (media-store.js indexHistory); ambiguous names are printed and skipped.
+// Then links existing topic facts to those documents in <dir>/../topics.db (topics.js backfillDocs), same rule: never guessed.
 if (import.meta.main && process.argv[2] === '--one') {
   await writeSidecar(process.argv[3], Number(process.argv[4]));
 } else if (import.meta.main) {
   const dir = resolve(process.argv[2] ?? new URL('../state/media', import.meta.url).pathname);
   const { indexHistory } = await import('./media-store.js');
   if (existsSync(dir)) console.log(`doc-text: ${indexHistory({ dir, historyDir: join(dir, '..', 'history') })} files newly linked to their chat`);
+  const db = join(dir, '..', 'topics.db');
+  if (existsSync(dir) && existsSync(db)) {
+    const [{ indexedDocs }, { createTopics }] = await Promise.all([import('./media-store.js'), import('./topics.js')]);
+    const topics = createTopics({ profile: { tag: '' }, file: db }); // backfillDocs needs no owner
+    const r = topics.backfillDocs(indexedDocs(dir));
+    topics.close();
+    console.log(`doc-text: ${r.facts} facts newly linked to ${r.docs} documents, ${r.ambiguous} ambiguous skipped`);
+  }
   const files = existsSync(dir) ? readdirSync(dir, { recursive: true }).map(String).filter((f) => /\.xlsx$/i.test(f)) : [];
   let failed = 0;
   for (const f of files) {
