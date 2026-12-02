@@ -158,3 +158,15 @@ test('backfill CLI links existing topic facts to their chat\'s indexed documents
   assert.match(r.stdout, /1 facts newly linked to 1 documents, 0 ambiguous skipped/);
   assert.match(cli().stdout, /0 facts newly linked/, 'idempotent');
 });
+
+test('xlsxRows: a header repeating a column letter, or blank, still gets a unique key (no cell overwritten)', async () => {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Data');
+  ws.addRow(['B', 'B', null, 'C']);
+  ws.addRow(['uno', 'dos', 'tres', 'cuatro']);
+  const path = join(mkdtempSync(join(tmpdir(), 'doc-text-')), 'dup.xlsx');
+  await wb.xlsx.writeFile(path);
+  const [head, row] = await xlsxRows(path);
+  assert.equal(new Set(head.columns).size, 4, head.columns.join(','));
+  assert.deepEqual(Object.values(row.cells).sort(), ['cuatro', 'dos', 'tres', 'uno']);
+});
