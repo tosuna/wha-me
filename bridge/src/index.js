@@ -133,7 +133,7 @@ const waAlerts = createWaAlerts({ alert: notifier.alert, url });
 const gates = {
   // Audios are only downloaded/transcribed for allowlisted contacts (the self-chat is always allowed inside wa.js);
   // in an allowlisted group, only for its respondTo members. Memory-only chats: every audio (local STT, no cost).
-  // The same gate saves their documents to state/media/ (never read by an agent); the self-chat gets the path.
+  // The same gate saves their documents to state/media/ (a reply run gets the ones its own chat mentions, agent.js runDocs); the self-chat gets the path.
   shouldTranscribe: (jid, participantIds) => {
     const c = core.lookupContact(contacts, jid);
     if (!c) return !!core.lookupContact(memoryChats.list(), jid);

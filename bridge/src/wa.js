@@ -56,7 +56,7 @@ function wipeAuth(dir) {
 // shouldTranscribe(chatJid, participantIds?) gates the download: only the self-chat and approved chats (in a group:
 // approved participants) spend CPU on STT (fails closed). allowGroup(groupJid): groups are dropped unless allowlisted;
 // onSkippedGroup(groupJid, timestampMs) hears each dropped group message (no text).
-// Documents in chats shouldTranscribe allows (not the self-chat) go to saveDocument({ id, fileName, at, buf }) -> path, and
+// Documents in chats shouldTranscribe allows (not the self-chat) go to saveDocument({ id, fileName, at, buf, chat }) -> path, and
 // notice(text) tells the self-chat where (nameOf(chatJid) names the chat). The content never enters the text.
 // Images in chats shouldDescribe(chatJid) allows (the self-chat included; never groups) go to
 // describeImage({ id, at, chatJid, caption, mimetype, buf }) -> description, kept in the text like an audio transcript.
@@ -91,7 +91,7 @@ export function createNormalizer({
     try {
       const buf = await download(m);
       if (buf.length > MAX_DOC_BYTES) return docText('documento demasiado grande', doc);
-      const path = await saveDocument({ id: m.key.id, fileName: doc.fileName, at: toMs(m.messageTimestamp), buf });
+      const path = await saveDocument({ id: m.key.id, fileName: doc.fileName, at: toMs(m.messageTimestamp), buf, chat: chatJid });
       line = `📎 ${nameOf(chatJid)}: ${name} guardado en ${path}`;
     } catch (e) {
       logError('document download failed:', e.message);

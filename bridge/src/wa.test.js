@@ -249,7 +249,7 @@ test('a document over 25 MB (declared, missing, or real) is not saved and the te
 test('a malicious file name is saved inside the media folder', async () => {
   const d = docSetup();
   await d.normalize(docMsg({ remoteJid: BEA, id: 'M1' }, doc({ fileName: '../../../etc/passwd' })));
-  assert.deepEqual(d.files(), [join('2026-10-15', 'M1-passwd')]);
+  assert.deepEqual(d.files().sort(), [join('2026-10-15', 'M1-passwd'), join('2026-10-15', 'index.jsonl')]);
 });
 
 test('a failed download is announced with the reason and handling continues', async () => {
@@ -266,7 +266,7 @@ test('the same document msgId twice leaves a single file, never rewritten', asyn
   const d = docSetup({ downloadImpl: async () => Buffer.from(`v${++n}`) });
   await d.normalize(docMsg({ remoteJid: BEA, id: 'D1' }));
   await d.normalize(docMsg({ remoteJid: BEA, id: 'D1' }));
-  assert.deepEqual(d.files(), [join('2026-10-15', 'D1-reporte.xlsx')]);
+  assert.deepEqual(d.files().sort(), [join('2026-10-15', 'D1-reporte.xlsx'), join('2026-10-15', 'index.jsonl')]);
   assert.equal(readFileSync(join(d.dir, '2026-10-15', 'D1-reporte.xlsx'), 'utf8'), 'v1');
 });
 
@@ -529,14 +529,14 @@ test('connectWa injects saveDocument/notice/nameOf into the upsert path', async 
   const notices = [];
   const w = fakeWa({
     download: async () => Buffer.from('PDF'), shouldTranscribe: (jid) => jid === BEA, nameOf: () => 'Bea', notice: (t) => notices.push(t),
-    saveDocument: async ({ id, fileName, buf }) => { saved.push([id, fileName, String(buf)]); return `/m/${id}-${fileName}`; },
+    saveDocument: async ({ id, fileName, buf, chat }) => { saved.push([id, fileName, String(buf), chat]); return `/m/${id}-${fileName}`; },
   });
   await tick();
   w.emit({ connection: 'open' });
   await w.p;
   w.last().ev.emit('messages.upsert', { messages: [m({ remoteJid: BEA }, doc())] });
   await new Promise((r) => setTimeout(r, 5));
-  assert.deepEqual([saved, notices], [[['X', 'reporte.xlsx', 'PDF']], ['📎 Bea: reporte.xlsx guardado en /m/X-reporte.xlsx']]);
+  assert.deepEqual([saved, notices], [[['X', 'reporte.xlsx', 'PDF', BEA]], ['📎 Bea: reporte.xlsx guardado en /m/X-reporte.xlsx']]);
 });
 
 // --- allowlisted groups ---
