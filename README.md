@@ -245,6 +245,17 @@ checks you configure, and what the pipeline pushes to GitHub.
   (`topics.db`), memory-only and seen chats, saved documents (`media/`), settings, the portal token, proposals.
 - `bridge/contacts.json`: your allowlist.
 
+Documents from allowlisted chats (yours included) are saved to `bridge/state/media/<date>/`, and `index.jsonl` in that
+folder records which chat each file came from. Each `.xlsx` also gets a `<file>.rows.jsonl` text copy next to it: one
+header line per sheet (hidden ones too), then one line per row with its cells and its fill color (`green`, `red`,
+`yellow`, …), since contacts often mark rows by color. Before a reply or investigation run, the files that chat's
+transcript mentions (the `.rows.jsonl` for a spreadsheet, the file itself for CSV, text and PDF) are linked into a
+temporary folder that only that run can read, and the transcript line points at it; the folder is removed when the run
+ends. Those runs cannot read `bridge/auth*`, `contacts.json`, `state/`, or anything in this checkout beside the path to
+your skill (e.g. the rest of `private/`). For files saved before this existed, run `npm --prefix bridge run doc-text`:
+it writes the missing sidecars and links each file to its chat from `state/history/`, skipping (and printing) any
+ambiguous name.
+
 All of them are in `.gitignore`. **Never commit them.** Keep your config and your skill outside the repo (point `WHA_ME_CONFIG` and
 `profile.skill.dir` at them), or under `private/`; never publish them.
 

@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAgent, parseStreamJson, PIPELINE_SETTINGS, SIM_JOB_SETTINGS, skillDir } from './agent.js';
@@ -869,4 +869,93 @@ test('runJob, runJobSim and runStep skip the owner\'s user settings (hooks, pers
 
 test('simulated-job and pipeline settings deny tools that schedule work after a one-shot run has ended', () => {
   for (const s of [SIM_JOB_SETTINGS, PIPELINE_SETTINGS]) for (const t of ['ScheduleWakeup', 'CronCreate']) assert.ok(s.permissions.deny.includes(t), t);
+});
+
+// --- received documents: this chat's saved files are linked into a per-run folder; bridge files and private siblings stay denied ---
+
+const DOC_AT = Date.UTC(2026, 9, 15, 18); // 2026-10-15 in any American timezone
+const OTHER = '5210000000999@s.whatsapp.net';
+
+// <tmp>/bridge/{state/{media/<day>/…, history/, store.json, …}} and <tmp>/private/{notes.md, adapters/, skills/{mine, other}}.
+function checkoutFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'checkout-'));
+  const bridge = join(root, 'bridge');
+  const state = join(bridge, 'state');
+  const day = join(state, 'media', new Date(DOC_AT).toLocaleDateString('sv-SE'));
+  mkdirSync(day, { recursive: true });
+  mkdirSync(join(state, 'history'));
+  for (const f of ['store.json', 'agent-runs.db', 'portal-token']) writeFileSync(join(state, f), '{}');
+  const save = (file, chat, body = 'x') => {
+    writeFileSync(join(day, file), body);
+    if (chat) writeFileSync(join(day, 'index.jsonl'), `${JSON.stringify({ file, chat, at: DOC_AT })}\n`, { flag: 'a' });
+  };
+  save('M1-list.xlsx', contact.jid);
+  writeFileSync(join(day, 'M1-list.xlsx.rows.jsonl'), '{"sheet":"S"}');
+  save('M2-data.csv', contact.jid, 'a,b');
+  save('M3-theirs.csv', OTHER);
+  save('M4-loose.csv', null);
+  for (const d of ['private/skills/mine/references', 'private/skills/other', 'private/adapters']) mkdirSync(join(root, d), { recursive: true });
+  writeFileSync(join(root, 'private/notes.md'), 'x');
+  return { root, bridge, state, day };
+}
+
+// The run's args plus, at spawn time, the [path, content] of each file in its per-run documents folder.
+async function docRun(run, transcript, bridge, { code = 0, profile = PROFILE } = {}) {
+  const seen = [];
+  const { spawn: inner, calls } = fakeSpawn(RESULT('REPLY:\nhola'), code);
+  const spawn = (cmd, args, opts) => {
+    for (const d of after(args, '--add-dir')) if (d.includes('wha-docs-')) seen.push(...readdirSync(d).map((f) => [join(d, f), readFileSync(join(d, f), 'utf8')]));
+    return inner(cmd, args, opts);
+  };
+  const knowledge = { ...KNOWLEDGE, tenants: { ...KNOWLEDGE.tenants, demo: { ...KNOWLEDGE.tenants.demo, infra: INFRA } } };
+  const agent = createAgent({ profile, workspace: WORKSPACE, knowledge, spawn, readFile, bridgeDir: bridge });
+  const error = await agent[run]({ contact, transcript, health: [], topics: [], handoff: HANDOFF }).then(() => null, (e) => e);
+  const args = calls[0].args;
+  return { args, prompt: args[1], seen, docs: after(args, '--add-dir').filter((d) => d.includes('wha-docs-')), error };
+}
+
+test('reply and investigation runs link only this chat\'s documents into a per-run folder, removed when the run ends', async () => {
+  const { bridge } = checkoutFixture();
+  const transcript = [
+    { author: 'CONTACTO', text: '[documento: list.xlsx] mira las verdes', at: DOC_AT },
+    { author: PROFILE.tag, text: '[documento: data.csv]', at: DOC_AT },
+    { author: 'CONTACTO', text: '[documento: theirs.csv]', at: DOC_AT }, // typed: another chat's file
+    { author: 'CONTACTO', text: '[documento: loose.csv]', at: DOC_AT }, // saved, but no index entry
+  ];
+  for (const run of ['runReply', 'runInvestigation']) {
+    const { prompt, seen, docs, error } = await docRun(run, transcript, bridge);
+    assert.equal(error, null);
+    assert.equal(docs.length, 1, run);
+    const [d] = docs;
+    assert.ok(prompt.includes(JSON.stringify(`[documento: list.xlsx · filas: ${join(d, 'M1-list.xlsx.rows.jsonl')}] mira las verdes`)), run);
+    assert.ok(prompt.includes(JSON.stringify(`[documento: data.csv · archivo: ${join(d, 'M2-data.csv')}]`)), run);
+    assert.ok(prompt.includes('"[documento: theirs.csv]"') && prompt.includes('"[documento: loose.csv]"'), run);
+    assert.deepEqual(seen.sort(), [[join(d, 'M1-list.xlsx.rows.jsonl'), '{"sheet":"S"}'], [join(d, 'M2-data.csv'), 'a,b']], run);
+    assert.ok(!existsSync(d), `${run}: removed after the run`);
+  }
+  const failed = await docRun('runReply', transcript, bridge, { code: 1 });
+  assert.ok(failed.error);
+  assert.ok(!existsSync(failed.docs[0]), 'removed after a failed run');
+  assert.deepEqual((await docRun('runReply', [{ author: 'CONTACTO', text: 'hola', at: DOC_AT }], bridge)).docs, [], 'no documents: no folder');
+});
+
+test('reply and investigation runs cannot read auth, auth-tg, contacts.json or state/ (media included)', async () => {
+  const { bridge, state } = checkoutFixture();
+  for (const run of ['runReply', 'runInvestigation']) {
+    const { args } = await docRun(run, [], bridge);
+    assert.ok(!after(args, '--add-dir').some((d) => d.startsWith(state)), run);
+    const { deny } = JSON.parse(after(args, '--settings')[0]).permissions;
+    for (const r of [`Read(/${bridge}/auth/**)`, `Read(/${bridge}/auth-tg/**)`, `Read(/${bridge}/contacts.json)`, `Read(/${state}/**)`]) assert.ok(deny.includes(r), `${run} ${r}`);
+  }
+});
+
+test('reply runs cannot read the checkout beside the path to the configured skill (e.g. the rest of private/)', async () => {
+  const { root, bridge } = checkoutFixture();
+  const profile = { ...PROFILE, skill: { ...PROFILE.skill, dir: join(root, 'private/skills/mine') } };
+  for (const run of ['runReply', 'runInvestigation']) {
+    const { deny } = JSON.parse(after((await docRun(run, [], bridge, { profile })).args, '--settings')[0]).permissions;
+    for (const r of [`Read(/${root}/private/notes.md)`, `Read(/${root}/private/adapters/**)`, `Read(/${root}/private/skills/other/**)`]) assert.ok(deny.includes(r), `${run} ${r}`);
+    const under = deny.filter((r) => r.startsWith(`Read(/${root}/`) && !r.startsWith(`Read(/${bridge}/`));
+    assert.equal(under.length, 3, `${run}: nothing else (the skill, bridge/src, config/, skills/ stay readable): ${under}`);
+  }
 });

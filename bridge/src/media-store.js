@@ -1,6 +1,8 @@
-import { readdirSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { join, resolve, sep } from 'node:path';
+import { basename, join, resolve, sep } from 'node:path';
+import { normalize as sameJid } from './core/allowlist.js';
+import { ensureSidecar } from './doc-text.js';
 
 const MAX_NAME = 100;
 // C0/C1 controls and bidi overrides (a U+202E name spoofs its extension in the notice).
@@ -18,22 +20,90 @@ export function safeFileName(name) {
 
 // Received documents on disk: <dir>/<YYYY-MM-DD local>/<msgId>-<name>, dirs 0700, files 0600.
 // The date comes from the message time, so the same msgId always maps to the same path; an existing file is never rewritten.
+// An .xlsx also gets its <file>.rows.jsonl sidecar (doc-text.js); a failed one is logged, the file is still saved.
+// chat (documents only): the newly saved file is recorded in <day>/index.jsonl as { file, chat, at }, so a reply run only
+// ever gets its own chat's files (findSaved).
+const dayFolder = (root, at) => join(root, new Date(at).toLocaleDateString('sv-SE'));
+const indexFile = (folder) => join(folder, 'index.jsonl');
+const record = (folder, entry) => appendFileSync(indexFile(folder), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+const readIndex = (folder) => {
+  try {
+    return readFileSync(indexFile(folder), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    throw e;
+  }
+};
+
 export function createMediaStore({ dir }) {
   const root = resolve(dir);
   return {
-    async save({ id, fileName, at, buf }) {
-      const folder = join(root, new Date(at).toLocaleDateString('sv-SE'));
+    async save({ id, fileName, at, buf, chat }) {
+      const folder = dayFolder(root, at);
       const path = join(folder, `${String(id).replace(/[^\w-]/g, '') || 'msg'}-${safeFileName(fileName)}`);
       if (!path.startsWith(folder + sep)) throw new Error('unsafe media path');
       await mkdir(folder, { recursive: true, mode: 0o700 });
       try {
         await writeFile(path, buf, { flag: 'wx', mode: 0o600 });
+        if (chat) record(folder, { file: basename(path), chat, at });
       } catch (e) {
         if (e.code !== 'EEXIST') throw e;
       }
+      await ensureSidecar(path).catch((e) => console.error('document sidecar failed:', e.message));
       return path;
     },
   };
+}
+
+// The file saved for a document named fileName in chat's message at `at` (transcript entries keep no message id): only a
+// file index.jsonl records for that chat and time. An unrecorded file is never returned. null if none.
+export function findSaved({ dir, fileName, at, chat }) {
+  if (!chat) return null;
+  const folder = dayFolder(resolve(dir), at);
+  const suffix = `-${safeFileName(fileName)}`;
+  const hit = readIndex(folder).find((e) => e.at === at && e.file.endsWith(suffix) && sameJid(e.chat) === sameJid(chat));
+  return hit ? join(folder, hit.file) : null;
+}
+
+const DOC = /^\[documento: ([^\]]+)\]/;
+
+// Backfill for files saved before index.jsonl existed: each '[documento: <name>]' line of history/<encoded jid>.jsonl claims
+// the file <day of its at>/<id>-<safe name>. Recorded only when that line has exactly one candidate and the file exactly
+// one claim; anything ambiguous is skipped and logged, never guessed. Returns how many files were recorded.
+export function indexHistory({ dir, historyDir, log = console.log }) {
+  const root = resolve(dir);
+  const claims = new Map(); // folder/file -> [{ chat, at }]
+  let files = [];
+  try { files = readdirSync(historyDir).filter((f) => f.endsWith('.jsonl')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  for (const f of files) {
+    const chat = decodeURIComponent(f.slice(0, -'.jsonl'.length));
+    for (const line of readFileSync(join(historyDir, f), 'utf8').split('\n')) {
+      let e;
+      try { e = JSON.parse(line); } catch { continue; }
+      const name = typeof e?.text === 'string' && e.at && DOC.exec(e.text)?.[1];
+      if (!name) continue;
+      const folder = dayFolder(root, e.at);
+      if (!existsSync(folder)) continue;
+      const found = readdirSync(folder).filter((n) => n.endsWith(`-${safeFileName(name)}`));
+      if (found.length > 1) log(`doc-text: skipped "${name}" (${chat}, ${new Date(e.at).toISOString()}): ${found.length} files match`);
+      if (found.length !== 1) continue;
+      const key = join(folder, found[0]);
+      claims.set(key, [...(claims.get(key) ?? []), { chat, at: e.at }]);
+    }
+  }
+  let added = 0;
+  for (const [path, list] of claims) {
+    const folder = resolve(path, '..');
+    const file = basename(path);
+    if (readIndex(folder).some((e) => e.file === file)) continue;
+    if (list.length > 1) {
+      log(`doc-text: skipped ${file}: claimed by ${list.length} history lines (${[...new Set(list.map((c) => c.chat))].join(', ')})`);
+      continue;
+    }
+    record(folder, { file, ...list[0] });
+    added++;
+  }
+  return added;
 }
 
 const DAY_DIR = /^\d{4}-\d{2}-\d{2}$/;

@@ -1,5 +1,5 @@
 // "521...:12@s.whatsapp.net" -> "521...@s.whatsapp.net"
-const normalize = (jid) => String(jid).replace(/:\d+@/, '@');
+export const normalize = (jid) => String(jid).replace(/:\d+@/, '@');
 
 export function lookupContact(contacts, jid) {
   const n = normalize(jid);
