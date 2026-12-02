@@ -2,7 +2,6 @@ import { appendFileSync, existsSync, readdirSync, readFileSync, rmSync } from 'n
 import { mkdir, writeFile } from 'node:fs/promises';
 import { basename, join, resolve, sep } from 'node:path';
 import { normalize as sameJid } from './core/allowlist.js';
-import { ensureSidecar } from './doc-text.js';
 
 const MAX_NAME = 100;
 // C0/C1 controls and bidi overrides (a U+202E name spoofs its extension in the notice).
@@ -49,7 +48,8 @@ export function createMediaStore({ dir }) {
       } catch (e) {
         if (e.code !== 'EEXIST') throw e;
       }
-      await ensureSidecar(path).catch((e) => console.error('document sidecar failed:', e.message));
+      // Lazy: doc-text.js's backfill CLI imports this module, so a static import back would deadlock its top-level await.
+      await import('./doc-text.js').then((m) => m.ensureSidecar(path)).catch((e) => console.error('document sidecar failed:', e.message));
       return path;
     },
   };
