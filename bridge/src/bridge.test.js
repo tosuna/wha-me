@@ -73,7 +73,7 @@ function fakeCore(over = {}) {
   };
 }
 
-function setup({ core = {}, state = {}, reply, job, trace = [], jobSim, snaps = [], dir = mkdtempSync(join(tmpdir(), 'wa-bridge-')), topics, topicLines, archiveRun, memoryChats = [], links = [], tracer, notify, runLog, actions, feedback, learner, contacts: cs = contacts, groups = {}, portalLink, requests, stageLock, seenChats = createSeenChats({ file: join(dir, 'seen-chats.json') }), investigation, work, execution, hasInfra, preflight = async () => ({}) } = {}) {
+function setup({ core = {}, state = {}, reply, job, trace = [], jobSim, snaps = [], dir = mkdtempSync(join(tmpdir(), 'wa-bridge-')), topics, topicLines, archiveRun, memoryChats = [], links = [], tracer, notify, runLog, actions, feedback, learner, contacts: cs = contacts, groups = {}, portalLink, requests, stageLock, seenChats = createSeenChats({ file: join(dir, 'seen-chats.json') }), investigation, work, execution, hasInfra, preflight = async () => ({}), wa: waOver = {}, saveDocument } = {}) {
   const log = [];
   const logs = [];
   const alerts = [];
@@ -101,6 +101,7 @@ function setup({ core = {}, state = {}, reply, job, trace = [], jobSim, snaps = 
     sendSticker: async (jid, buffer) => { log.push(['sticker', jid, buffer]); return `B${++sent}`; },
     sendDocument: async (jid, doc) => { log.push(['document', jid, doc]); return `B${++sent}`; },
     fetchGroups: async () => { if (groups instanceof Error) throw groups; return groups; },
+    ...waOver,
   };
   const calls = { reply: [], job: [], jobSim: [], recall: [], archive: [], investigation: [], work: [], execution: [] };
   const realTopics = topics ?? createTopics({ profile: PROFILE, file: ':memory:', now: () => t });
@@ -138,7 +139,7 @@ function setup({ core = {}, state = {}, reply, job, trace = [], jobSim, snaps = 
   const leaks = createSecretGuard({ readFile: () => `//npm.pkg.github.com/:_authToken=${NPM_TOKEN}\n`, secrets: [PORTAL_TOKEN] });
   const archiver = createArchivist({ profile: PROFILE, topics, run: archiveRun ?? (async () => ({ ops: [], costUsd: 0.001 })), leaks, now: () => t });
   const archivist = { archive: (a) => { calls.archive.push(a); return archiver.archive(a); } };
-  const make = () => createBridge({ profile: PROFILE, workspace: { root: ROOT }, wa, store, agent, clock, contacts: cs, selfJid: SELF, core: c, health, leaks, topics, archivist, memoryChats: { list: () => memoryChats }, contactLinks: { list: () => links }, trace: tracer, notify: notify ?? ((a) => alerts.push(a)), runLog, actions, feedback, learner, portalLink, requests, stageLock, seenChats, hasInfra, preflight, outboxDir: join(dir, 'outbox'), saveDocument: createMediaStore({ dir: join(dir, 'media') }).save, log: (...a) => logs.push(a.join(' ')) });
+  const make = () => createBridge({ profile: PROFILE, workspace: { root: ROOT }, wa, store, agent, clock, contacts: cs, selfJid: SELF, core: c, health, leaks, topics, archivist, memoryChats: { list: () => memoryChats }, contactLinks: { list: () => links }, trace: tracer, notify: notify ?? ((a) => alerts.push(a)), runLog, actions, feedback, learner, portalLink, requests, stageLock, seenChats, hasInfra, preflight, outboxDir: join(dir, 'outbox'), saveDocument: saveDocument ?? createMediaStore({ dir: join(dir, 'media') }).save, log: (...a) => logs.push(a.join(' ')) });
   const bridge = make();
   let m = 0;
   const msg = (chatJid, text, extra = {}) =>
@@ -2590,6 +2591,16 @@ test('work run: a live contact gets its REPLY sent; the handoff is stored; a PRO
   assert.deepEqual({ ...p, createdAt: typeof p.createdAt }, { id: 1, jid: BEA, contact: 'Bea', ...PROP, status: 'pending', createdAt: 'number', shadow: false });
 });
 
+test('work run: a failed send to the contact still leaves the proposal persisted and posted to the owner', async () => {
+  const s = working({
+    contacts: AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c)),
+    wa: { sendText: async (jid, text) => { if (text.startsWith('ya revisé')) throw new Error('socket cerrado'); s.log.push(['send', jid, text]); return 'B0'; } },
+  });
+  await triggered(s);
+  assert.equal(s.store.getProposals()[0]?.status, 'pending');
+  assert.ok(s.toSelf().includes(PROPUESTA_1()), s.toSelf().join('\n---\n'));
+});
+
 test('work run: malformed proposals are reported, never stored; an APPROVE or IMPLEMENT is never acted on', async () => {
   const s = working({ work: { ...WORK_OUT, proposals: [], badProposals: [{ error: 'missing message', raw: 'PROPOSE:\nwhat: x' }], approve: { folios: ['X-1'] }, implement: { summary: 's', spec: 'x' } } });
   await triggered(s);
@@ -2715,6 +2726,22 @@ test('execution (shadow): the effect runs; the contact part is a [sombra] draft 
   assert.equal(s.toSelf().at(-1), '[sombra · WA] → Bea:\n\nlisto, ya quedó cerrado\n\nte mando el reporte\n\nArchivos: reporte.csv');
   assert.deepEqual(s.toContact(BEA), []);
   assert.equal(s.log.filter((l) => l[0] === 'document').length, 0);
+});
+
+test('execution (live): sent but not recorded locally -> the owner hears it was sent and not saved, not "no envié"', async () => {
+  const s = setup({ contacts: LIVE_BEA, execution: writes({ 'reporte.csv': 'a\n' }), saveDocument: async () => { throw new Error('disco lleno'); } });
+  addProp(s);
+  await approve(s);
+  assert.equal(s.log.filter((l) => l[0] === 'document').length, 1);
+  assert.ok(!s.toSelf().some((m) => m.startsWith('no envié')), s.toSelf().join('\n---\n'));
+  assert.ok(s.toSelf().includes('envié reporte.csv a Bea, pero no lo pude registrar: disco lleno'), s.toSelf().join('\n---\n'));
+});
+
+test('execution (live): a failed send is still reported as "no envié"', async () => {
+  const s = setup({ contacts: LIVE_BEA, execution: writes({ 'reporte.csv': 'a\n' }), wa: { sendDocument: async () => { throw new Error('socket cerrado'); } } });
+  addProp(s);
+  await approve(s);
+  assert.ok(s.toSelf().includes('no envié reporte.csv a Bea: socket cerrado'));
 });
 
 for (const result of ['failed', 'partial']) {
