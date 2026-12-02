@@ -139,3 +139,22 @@ test('backfill CLI (`npm run doc-text <dir>`) exits 0 and writes the missing sid
   assert.equal(r.status, 0, r.stderr);
   assert.ok(existsSync(join(day, 'MSG9-book.xlsx.rows.jsonl')));
 });
+
+test('backfill CLI links existing topic facts to their chat\'s indexed documents in <dir>/../topics.db', async () => {
+  const { createTopics } = await import('./topics.js');
+  const root = mkdtempSync(join(tmpdir(), 'doc-text-cli-'));
+  const at = Date.UTC(2026, 0, 1, 18);
+  const day = join(root, 'media', new Date(at).toLocaleDateString('sv-SE'));
+  mkdirSync(day, { recursive: true });
+  writeFileSync(join(day, 'M1-a.csv'), 'x');
+  writeFileSync(join(day, 'index.jsonl'), `${JSON.stringify({ file: 'M1-a.csv', chat: 'c@s.whatsapp.net', at })}\n`);
+  const topics = createTopics({ profile: { tag: 'OWNER' }, file: join(root, 'topics.db') });
+  topics.apply([{ op: 'new_topic', ref: 'n', title: 'Uno', msg: 0 }, { op: 'add_fact', topic: 'n', text: 'mandó un archivo', msg: 0 }],
+    { chat: { jid: 'c@s.whatsapp.net', name: 'C', kind: 'private' }, entries: [{ person: 'c', text: 'x', at }] });
+  topics.close();
+  const cli = () => spawnSync(process.execPath, [fileURLToPath(new URL('./doc-text.js', import.meta.url)), join(root, 'media')], { timeout: 30_000, encoding: 'utf8' });
+  const r = cli();
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /1 facts newly linked to 1 documents, 0 ambiguous skipped/);
+  assert.match(cli().stdout, /0 facts newly linked/, 'idempotent');
+});

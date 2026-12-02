@@ -85,7 +85,7 @@ feedback.sweep();
 setInterval(() => feedback.sweep(), 10 * 60 * 1000).unref();
 const requests = createRequests({ profile, file: join(stateDir, RUNS_DB), leaks });
 // Cross-chat topic memory: fed by every contacts.json chat and the memory-only chats (state/memory-chats.json).
-const topics = createTopics({ profile, file: join(stateDir, 'topics.db') });
+const topics = createTopics({ profile, file: join(stateDir, 'topics.db'), mediaDir: join(stateDir, 'media') });
 const memoryChats = createMemoryChats({ file: join(stateDir, 'memory-chats.json') });
 // Chats in neither list (no text), offered in the portal's Memoria view.
 const seenChats = createSeenChats({ file: join(stateDir, 'seen-chats.json') });

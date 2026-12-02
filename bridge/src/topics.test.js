@@ -1,5 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { contactKey, createTopics, opaqueKey } from './topics.js';
 import example from '../../config/example.config.js';
 
@@ -269,4 +273,111 @@ test('recall takes a person key as is: a Telegram key recalls its own topics', (
     { chat: TG, entries: [E('tg:rafa', 'te mando las sedes')] });
   assert.equal(topics.recall({ person: 'tg:rafa', chat: TG, text: 'sedes' }).length, 1);
   assert.deepEqual(topics.recall({ person: 'rafa', chat: { jid: 'c@s.whatsapp.net', kind: 'private' }, text: 'sedes' }), []);
+});
+
+// --- documents follow the discretion rule (fact_docs) ---
+const DOC_DAY = new Date(T0).toLocaleDateString('sv-SE');
+function mediaFixture(files) { // files: [[file, chat]] indexed at T0
+  const dir = mkdtempSync(join(tmpdir(), 'topics-media-'));
+  mkdirSync(join(dir, DOC_DAY));
+  for (const [file, chat] of files) {
+    writeFileSync(join(dir, DOC_DAY, file), 'x');
+    writeFileSync(join(dir, DOC_DAY, 'index.jsonl'), `${JSON.stringify({ file, chat, at: T0 })}\n`, { flag: 'a' });
+  }
+  return dir;
+}
+function docSetup(files = [['M1-sedes.xlsx', ELIO.jid], ['M2-otro.csv', CIRO.jid]]) {
+  const mediaDir = mediaFixture(files);
+  return { mediaDir, topics: createTopics({ profile: PROFILE, file: ':memory:', mediaDir, now: () => T0 }) };
+}
+const SEDES = { file: `${DOC_DAY}/M1-sedes.xlsx`, name: 'sedes.xlsx' };
+// Elio's private chat: he sends the file, then says to see it with Ciro; Ciro becomes a participant.
+const elioDoc = (topics, extra = {}) => topics.apply([
+  { op: 'new_topic', ref: 'a', title: 'Lista de sedes', msg: 0 },
+  { op: 'add_fact', topic: 'a', text: 'Elio mandó la lista de sedes', msg: 0 },
+  { op: 'add_participant', topic: 'a', person: 'Ciro', msg: 1 },
+  ...(extra.ops ?? []),
+], { chat: ELIO, entries: [E('elio', '[documento: sedes.xlsx]'), E('elio', 'véelo con Ciro'), E('elio', '[documento: otro.csv]')], knownPeople: KNOWN });
+
+test('an archived document fact is linked to its file; recall carries it to a run where the fact is mentionable', () => {
+  const { topics } = docSetup();
+  assert.equal(elioDoc(topics).applied, 3);
+  const inElio = topics.recall({ person: 'elio', chat: ELIO, text: '' })[0].facts[0];
+  assert.deepEqual(inElio.docs, [SEDES]);
+  // Ciro's private chat: Ciro and the author (Elio) both participate -> mentionable, document included
+  const inCiro = topics.recall({ person: 'ciro', chat: CIRO, text: '' });
+  assert.deepEqual(inCiro[0].facts.map((f) => f.docs), [[SEDES]]);
+});
+
+test('documents never leak where the fact is not mentionable: a non-participant, or a group', () => {
+  const { topics } = docSetup();
+  elioDoc(topics);
+  assert.deepEqual(topics.recall({ person: 'equis', chat: X, text: 'lista de sedes' }), []);
+  assert.deepEqual(topics.recall({ person: 'ciro', chat: GROUP, text: 'lista de sedes' }), []);
+});
+
+test('archivist docs: only document entries of the batch; a text line, out of range or junk index is dropped', () => {
+  const { topics } = docSetup();
+  elioDoc(topics);
+  const [{ id }] = topics.list();
+  const ctx = { chat: ELIO, entries: [E('elio', 'aquí está'), E('elio', '[documento: sedes.xlsx]')] };
+  const r = topics.apply([{ op: 'add_fact', topic: id, text: 'Elio confirmó la lista', msg: 0, docs: [1, 0, 9, -1, 'x'] }], ctx);
+  assert.equal(r.applied, 1);
+  assert.equal(r.dropped.length, 4);
+  const f = topics.recall({ person: 'elio', chat: ELIO, text: '' })[0].facts.at(-1);
+  assert.equal(f.text, 'Elio confirmó la lista');
+  assert.deepEqual(f.docs, [SEDES]);
+});
+
+test('a fact never links a file of another chat, even if a contact types its name', () => {
+  const { topics } = docSetup();
+  // In Elio's chat, "[documento: otro.csv]" names Ciro's file: not found for this chat -> no link
+  elioDoc(topics, { ops: [{ op: 'add_fact', topic: 'a', text: 'Elio mandó otro.csv', msg: 2 }] });
+  const facts = topics.recall({ person: 'elio', chat: ELIO, text: '' })[0].facts;
+  assert.equal(facts.length, 2);
+  assert.equal(facts.find((f) => f.text.includes('otro.csv')).docs, undefined);
+});
+
+test('opening an existing topics.db creates fact_docs and keeps the old data', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'topics-old-')), 'topics.db');
+  const old = new DatabaseSync(file);
+  old.exec(`CREATE TABLE topics (id INTEGER PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE facts (id INTEGER PRIMARY KEY, topic_id INTEGER NOT NULL, text TEXT NOT NULL, said_by TEXT NOT NULL, chat_jid TEXT, chat_name TEXT, chat_kind TEXT, at INTEGER NOT NULL, created_at INTEGER NOT NULL);
+    INSERT INTO topics VALUES (1, 'Viejo', 'open', ${T0}, ${T0});
+    INSERT INTO facts VALUES (1, 1, 'hecho viejo', 'elio', '${ELIO.jid}', 'Elio', 'private', ${T0}, ${T0});`);
+  old.close();
+  const topics = createTopics({ profile: PROFILE, file, now: () => T0 });
+  assert.equal(topics.get(1).facts[0].text, 'hecho viejo');
+  topics.close();
+  const db = new DatabaseSync(file);
+  assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name = 'fact_docs'").get());
+  db.close();
+});
+
+test('backfillDocs links the unambiguous cases (same at, or name in text within the window) and skips the ambiguous', () => {
+  const topics = createTopics({ profile: PROFILE, file: ':memory:', now: () => T0 });
+  const at = (h) => T0 + h * 60 * 60 * 1000;
+  const hours = [0, 2, 200, 1];
+  const fact = (topic, text, h) => ({ op: 'add_fact', topic, text, msg: hours.indexOf(h) });
+  const entries = hours.map((h) => E('owner', 'x', at(h)));
+  topics.apply([
+    { op: 'new_topic', ref: 'u', title: 'Uno', msg: 0 }, { op: 'new_topic', ref: 'd', title: 'Dos', msg: 0 },
+    fact('u', 'Elio mandó un archivo', 0), // (a) same at as a.csv -> a.csv
+    fact('u', 'b.csv trae las sedes', 2), // (b) name in text, 3 h after b.csv
+    fact('u', 'b.csv otra vez', 200), // outside the window
+    fact('u', 'd.csv y e.csv', 1), // two documents match one fact -> skipped
+    fact('u', 'c.csv en uno', 1), // c.csv matches facts in two topics -> skipped
+    fact('d', 'c.csv en dos', 1),
+  ], { chat: ELIO, entries });
+  const ciro = topics.apply([{ op: 'new_topic', ref: 'c', title: 'Tres', msg: 0 }, fact('c', 'a.csv de Ciro', 0)], { chat: CIRO, entries });
+  assert.equal(ciro.applied, 2); // other chat, same at: never linked to Elio's file
+  const docs = ['a.csv', 'b.csv', 'c.csv', 'd.csv', 'e.csv']
+    .map((name, i) => ({ file: `${DOC_DAY}/M${i}-${name}`, name, chat: ELIO.jid, at: name === 'a.csv' ? T0 : at(-1) }));
+  const logs = [];
+  const r = topics.backfillDocs(docs, (l) => logs.push(l));
+  assert.deepEqual(r, { facts: 2, docs: 2, ambiguous: 2 });
+  assert.equal(logs.length, 2);
+  assert.deepEqual(topics.backfillDocs(docs, () => {}), { facts: 0, docs: 0, ambiguous: 2 }, 'idempotent');
+  const linked = topics.get(1).facts.filter((f) => f.docs?.length).map((f) => [f.text, f.docs.map((d) => d.name)]);
+  assert.deepEqual(linked, [['Elio mandó un archivo', ['a.csv']], ['b.csv trae las sedes', ['b.csv']]]);
 });

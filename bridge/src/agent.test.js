@@ -943,7 +943,7 @@ function checkoutFixture() {
 }
 
 // The run's args plus, at spawn time, the [path, content] of each file in its per-run documents folder.
-async function docRun(run, transcript, bridge, { code = 0, profile = PROFILE } = {}) {
+async function docRun(run, transcript, bridge, { code = 0, profile = PROFILE, topics = [] } = {}) {
   const seen = [];
   const { spawn: inner, calls } = fakeSpawn(RESULT('REPLY:\nhola'), code);
   const spawn = (cmd, args, opts) => {
@@ -952,7 +952,7 @@ async function docRun(run, transcript, bridge, { code = 0, profile = PROFILE } =
   };
   const knowledge = { ...KNOWLEDGE, tenants: { ...KNOWLEDGE.tenants, demo: { ...KNOWLEDGE.tenants.demo, infra: INFRA } } };
   const agent = createAgent({ profile, workspace: WORKSPACE, knowledge, spawn, readFile, bridgeDir: bridge });
-  const error = await agent[run]({ contact, transcript, health: [], topics: [], handoff: HANDOFF }).then(() => null, (e) => e);
+  const error = await agent[run]({ contact, transcript, health: [], topics, handoff: HANDOFF }).then(() => null, (e) => e);
   const args = calls[0].args;
   return { args, prompt: args[1], seen, docs: after(args, '--add-dir').filter((d) => d.includes('wha-docs-')), error };
 }
@@ -980,6 +980,22 @@ test('reply and investigation runs link only this chat\'s documents into a per-r
   assert.ok(failed.error);
   assert.ok(!existsSync(failed.docs[0]), 'removed after a failed run');
   assert.deepEqual((await docRun('runReply', [{ author: 'CONTACTO', text: 'hola', at: DOC_AT }], bridge)).docs, [], 'no documents: no folder');
+});
+
+test('documents of recalled topic facts (any chat) join the per-run folder, tagged in <topics>; a path outside media never does', async () => {
+  const { bridge, day } = checkoutFixture();
+  const rel = `${day.split('/').at(-1)}/M3-theirs.csv`;
+  const fact = (docs) => ({ at: '2026-10-15T18:00:00.000Z', by: 'elio', where: 'privado con Elio', text: 'Elio mandó la lista', mention: true, docs });
+  const topics = [{ ...TOPIC, facts: [fact([{ file: rel, name: 'theirs.csv' }, { file: '../store.json', name: 'store.json' }])] }];
+  for (const run of ['runReply', 'runInvestigation']) {
+    const { prompt, seen, docs } = await docRun(run, [], bridge, { topics });
+    assert.equal(docs.length, 1, run);
+    const [d] = docs;
+    assert.deepEqual(seen, [[join(d, 'M3-theirs.csv'), 'x']], run);
+    const line = prompt.split('\n').find((l) => l.includes('Elio mandó la lista'));
+    assert.deepEqual(JSON.parse(line).facts[0].docs, [`[documento: theirs.csv · archivo: ${join(d, 'M3-theirs.csv')}]`, '[documento: store.json]'], run);
+    assert.ok(!prompt.includes(rel), `${run}: the media-relative path never reaches the model`);
+  }
 });
 
 test('reply and investigation runs cannot read auth, auth-tg, contacts.json or state/ (media included)', async () => {

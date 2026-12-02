@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { normalize as sameJid } from './core/allowlist.js';
+import { findSaved } from './media-store.js';
 
 // Cross-chat topic memory (asuntos): every chat's archivist writes facts here, every reply run recalls from here.
 // topic_search holds one row per topic (title + all fact texts, rowid = topic id), rebuilt whenever the topic changes.
@@ -16,6 +18,8 @@ CREATE TABLE IF NOT EXISTS facts (
   chat_jid TEXT, chat_name TEXT, chat_kind TEXT, at INTEGER NOT NULL, created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS facts_topic ON facts (topic_id, at);
+-- A fact's documents: file = <day>/<file> under the media dir, always a file indexed for the fact's own chat (see apply).
+CREATE TABLE IF NOT EXISTS fact_docs (fact_id INTEGER NOT NULL, file TEXT NOT NULL, name TEXT NOT NULL, UNIQUE (fact_id, file));
 CREATE TABLE IF NOT EXISTS cursors (chat_jid TEXT PRIMARY KEY, last_at INTEGER NOT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS topic_search USING fts5(body, tokenize = 'unicode61 remove_diacritics 2');`;
 
@@ -28,6 +32,8 @@ const MAX_QUERY_TOKENS = 40;
 const MAX_SCAN = 200; // facts per topic scanned for mentionable ones
 const MAX_VISIBLE = 60; // topics one archivist batch may see and touch
 const TEXT_HITS = 5; // FTS hits per the owner / bridge message
+const BACKFILL_WINDOW = 12 * 60 * 60 * 1000; // ponytail: a fact naming a document links it only within 12 h after it; widen if real links are missed
+const DOC = /^\[documento: ([^\]]+)\]/;
 
 // Stable id per person: contacts.json lists each person under two jids with the same name.
 export const contactKey = (name) => String(name).normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase()
@@ -60,8 +66,9 @@ const ftsQuery = (text, numbers = false) => {
   return tokens.map((w) => `"${w}"`).join(' OR ');
 };
 
-// profile: the owner; tag.toLowerCase() is the owner's person key.
-export function createTopics({ profile, file, now = Date.now }) {
+// profile: the owner; tag.toLowerCase() is the owner's person key. mediaDir: state/media (media-store.js), where a document
+// fact's file is looked up; without it no fact gets documents.
+export function createTopics({ profile, file, mediaDir, now = Date.now, log = console.error }) {
   const ownerKey = profile.tag.toLowerCase();
   const SYSTEM = [ownerKey, 'bridge']; // the owner and bridge events
   if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true });
@@ -92,6 +99,15 @@ export function createTopics({ profile, file, now = Date.now }) {
       db.exec('ROLLBACK');
       throw e;
     }
+  };
+
+  const docsOf = (factId) => db.prepare('SELECT file, name FROM fact_docs WHERE fact_id = ? ORDER BY rowid').all(factId).map((d) => ({ file: d.file, name: d.name }));
+  const linkDoc = (factId, doc) => db.prepare('INSERT OR IGNORE INTO fact_docs (fact_id, file, name) VALUES (?, ?, ?)').run(factId, doc.file, doc.name).changes;
+  // The saved file of a '[documento: <name>]' entry of this chat's batch (findSaved: indexed for this chat at that time), else null.
+  const docEntry = (chat, e) => {
+    const name = mediaDir && chat?.jid && Number.isFinite(e?.at) && typeof e.text === 'string' && DOC.exec(e.text)?.[1];
+    const path = name && findSaved({ dir: mediaDir, fileName: name, at: e.at, chat: chat.jid });
+    return path ? { file: relative(resolve(mediaDir), path).split(sep).join('/'), name } : null;
   };
 
   const search = (q, n) => (q ? db.prepare('SELECT rowid AS id FROM topic_search WHERE topic_search MATCH ? ORDER BY rank LIMIT ?').all(q, n).map((r) => r.id) : []);
@@ -125,8 +141,11 @@ export function createTopics({ profile, file, now = Date.now }) {
   // [{ person, text, at }]; knownPeople = [{ name, key }] that may be added as participants (contacts.json first).
   // Every op cites its message (`msg`): said_by and at come from that entry, never from the model. Only topics in the
   // batch's view (or created by it) can be touched; adding people or closing needs the owner, a participant or a new topic.
+  // A fact gets the document of its cited entry and of the entries its `docs` (message indexes) cite; an index that is not a
+  // document of this chat in this batch is dropped (returned in `dropped`, logged). The model never names a file.
   function apply(ops, { chat, entries = [], knownPeople = [], now: t = now() }) {
     const { visible, joinable } = view({ chat, entries });
+    const dropped = [];
     const batch = new Set(entries.map((e) => e.person));
     const refs = new Map();
     const created = new Set();
@@ -173,8 +192,15 @@ export function createTopics({ profile, file, now = Date.now }) {
       if (op.op === 'add_fact') {
         const text = oneLine(op.text, MAX_TEXT);
         if (!text) return 'bad text';
-        db.prepare('INSERT INTO facts (topic_id, text, said_by, chat_jid, chat_name, chat_kind, at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(id, text, by, chat?.jid ?? null, chat?.name ?? null, chat?.kind ?? null, Number.isFinite(e.at) ? e.at : t, t);
+        const factId = db.prepare('INSERT INTO facts (topic_id, text, said_by, chat_jid, chat_name, chat_kind, at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(id, text, by, chat?.jid ?? null, chat?.name ?? null, chat?.kind ?? null, Number.isFinite(e.at) ? e.at : t, t).lastInsertRowid;
+        const own = docEntry(chat, e);
+        if (own) linkDoc(factId, own);
+        for (const i of Array.isArray(op.docs) ? op.docs : []) {
+          const doc = Number.isInteger(i) && i >= 0 ? docEntry(chat, entries[i]) : null;
+          if (doc) linkDoc(factId, doc);
+          else dropped.push({ msg: op.msg, doc: i });
+        }
         // The author joins only where the owner or this batch put them; otherwise the fact is stored, the author stays out.
         if (by !== 'bridge' && (by === ownerKey || created.has(id) || joinable.has(id))) addParticipant(id, by);
       } else {
@@ -198,7 +224,8 @@ export function createTopics({ profile, file, now = Date.now }) {
         else applied += 1;
       });
       for (const id of touched) touch(id, t);
-      return { applied, rejected };
+      if (dropped.length) log(`topics: dropped ${dropped.length} document reference(s) that are not a document of this batch`);
+      return { applied, rejected, ...(dropped.length && { dropped }) };
     });
   }
 
@@ -229,6 +256,7 @@ export function createTopics({ profile, file, now = Date.now }) {
           where: f.chat_jid === chat?.jid ? 'este chat' : f.chat_kind === 'group' ? `grupo ${f.chat_name}` : `privado con ${f.chat_name}`,
           text: f.text,
           mention: true,
+          ...((d) => (d.length ? { docs: d } : {}))(docsOf(f.id)),
         }));
       return { id, title: topic.title, status: topic.status, participants, facts };
     }).filter((t) => t.facts.length).slice(0, maxTopics);
@@ -242,10 +270,40 @@ export function createTopics({ profile, file, now = Date.now }) {
   const setStatus = (id, status) => !!topicRow(id) && tx(() => { db.prepare('UPDATE topics SET status = ? WHERE id = ?').run(status, id); touch(id, now()); return true; });
   const factShape = (f) => ({
     id: f.id, text: f.text, saidBy: f.said_by, chatJid: f.chat_jid, chatName: f.chat_name, chatKind: f.chat_kind, at: f.at, createdAt: f.created_at,
+    ...((d) => (d.length ? { docs: d } : {}))(docsOf(f.id)),
   });
 
+  // One-time backfill (doc-text.js): docs = indexed documents [{ file, name, chat, at }] (media-store.js indexedDocs). A fact
+  // of the same chat links a document when (a) its at equals the document's, or (b) its text contains the document's name
+  // and it is at most BACKFILL_WINDOW after it. A fact matching several documents, or a document matching facts in several
+  // topics, links nothing and is logged. Idempotent. -> { facts, docs, ambiguous } newly linked / skipped.
+  function backfillDocs(docs, out = console.log) {
+    const facts = db.prepare('SELECT id, topic_id, text, chat_jid, at FROM facts WHERE chat_jid IS NOT NULL').all();
+    const pairs = [];
+    for (const d of docs) {
+      for (const f of facts) {
+        if (sameJid(f.chat_jid) !== sameJid(d.chat)) continue;
+        if (f.at === d.at || (f.text.includes(d.name) && f.at >= d.at && f.at - d.at <= BACKFILL_WINDOW)) pairs.push({ f, d });
+      }
+    }
+    const perFact = Map.groupBy(pairs, (p) => p.f.id);
+    let ambiguous = 0;
+    const ok = pairs.filter((p) => perFact.get(p.f.id).length === 1);
+    for (const [id, list] of perFact) if (list.length > 1) { ambiguous++; out(`topics backfill: skipped fact ${id}: ${list.length} documents match`); }
+    const perDoc = Map.groupBy(ok, (p) => p.d.file);
+    const linked = { facts: new Set(), docs: new Set() };
+    tx(() => {
+      for (const [file, list] of perDoc) {
+        const topicIds = new Set(list.map((p) => p.f.topic_id));
+        if (topicIds.size > 1) { ambiguous++; out(`topics backfill: skipped ${file}: matches facts in ${topicIds.size} topics`); continue; }
+        for (const { f, d } of list) if (linkDoc(f.id, d)) { linked.facts.add(f.id); linked.docs.add(d.file); }
+      }
+    });
+    return { facts: linked.facts.size, docs: linked.docs.size, ambiguous };
+  }
+
   return {
-    visibleTopics, apply, recall,
+    visibleTopics, apply, recall, backfillDocs,
     list: ({ status } = {}) => (status
       ? db.prepare('SELECT * FROM topics WHERE status = ? ORDER BY updated_at DESC, id DESC LIMIT 500').all(status)
       : db.prepare('SELECT * FROM topics ORDER BY updated_at DESC, id DESC LIMIT 500').all()).map(shape),
@@ -259,10 +317,12 @@ export function createTopics({ profile, file, now = Date.now }) {
       const f = db.prepare('SELECT topic_id FROM facts WHERE id = ?').get(id);
       if (!f) return false;
       db.prepare('DELETE FROM facts WHERE id = ?').run(id);
+      db.prepare('DELETE FROM fact_docs WHERE fact_id = ?').run(id);
       touch(f.topic_id, now());
       return true;
     }),
     deleteTopic: (id) => !!topicRow(id) && tx(() => {
+      db.prepare('DELETE FROM fact_docs WHERE fact_id IN (SELECT id FROM facts WHERE topic_id = ?)').run(id);
       for (const t of ['facts', 'participants']) db.prepare(`DELETE FROM ${t} WHERE topic_id = ?`).run(id);
       db.prepare('DELETE FROM topics WHERE id = ?').run(id);
       reindex(id); // drops the search row (the topic is gone)
