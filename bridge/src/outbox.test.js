@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import ExcelJS from 'exceljs';
 import { fileLeaks, pickFiles } from './outbox.js';
 import { createSecretGuard } from './secrets.js';
 
@@ -34,4 +35,53 @@ test('fileLeaks: a csv or txt with a secret pattern is caught; a clean one and a
   assert.equal(await fileLeaks(file('b.txt', `${'AK'}IA${'ABCDEFGHIJKLMNOP'}`), leaks), true); // split so gitleaks skips the fake key
   assert.equal(await fileLeaks(file('c.csv', 'id,estado\n12,cerrado\n'), leaks), false);
   assert.equal(await fileLeaks(file('d.pdf', 'ghp_FAKE'), leaks), false);
+});
+
+// A workbook whose rows are `filler` x n, then one row with `last` in it.
+async function workbook(path, last, n = 0) {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Data');
+  ws.addRow(['id', 'nota']);
+  for (let i = 0; i < n; i++) ws.addRow([i, 'relleno '.repeat(20)]);
+  ws.addRow([n, last]);
+  await wb.xlsx.writeFile(path);
+  return { path, name: 'r.xlsx' };
+}
+
+test('fileLeaks (xlsx): scans the delivered workbook itself; a clean <file>.rows.jsonl left next to it by the run is ignored', async () => {
+  const box = mkdtempSync(join(tmpdir(), 'wa-outbox-'));
+  const leaks = createSecretGuard({ readFile: () => '' });
+  const f = await workbook(join(box, 'r.xlsx'), 'ghp_FAKEFAKEFAKE');
+  writeFileSync(`${f.path}.rows.jsonl`, '{"sheet":"Data","row":2,"cells":{"nota":"limpio"}}\n');
+  assert.equal(await fileLeaks(f, leaks), true);
+  assert.equal(await fileLeaks(await workbook(join(box, 'ok.xlsx'), 'limpio'), leaks), false);
+  assert.ok(!existsSync(join(box, 'ok.xlsx.rows.jsonl')), 'no sidecar written into the outbox');
+});
+
+test('fileLeaks (xlsx): a sidecar truncated by its size cap counts as a leak (the dropped rows were never scanned)', async () => {
+  const box = mkdtempSync(join(tmpdir(), 'wa-outbox-'));
+  const leaks = createSecretGuard({ readFile: () => '' });
+  const f = await workbook(join(box, 'r.xlsx'), 'limpio', 50);
+  assert.equal(await fileLeaks(f, leaks, { maxSidecarBytes: 1000 }), true);
+  assert.equal(await fileLeaks(f, leaks), false);
+});
+
+test('fileLeaks (xlsx): a failed cleanup of the private temp copy never changes the verdict nor throws', { skip: process.getuid?.() === 0 && 'root ignores dir permissions' }, async () => {
+  const box = mkdtempSync(join(tmpdir(), 'wa-outbox-'));
+  const parent = mkdtempSync(join(tmpdir(), 'wa-tmp-'));
+  const clean = await workbook(join(box, 'ok.xlsx'), 'limpio');
+  const leaky = await workbook(join(box, 'r.xlsx'), 'ghp_FAKEFAKEFAKE');
+  const guard = createSecretGuard({ readFile: () => '' });
+  const leaks = (text) => { chmodSync(parent, 0o500); return guard(text); }; // the temp copy can no longer be removed
+  const prev = process.env.TMPDIR;
+  process.env.TMPDIR = parent;
+  try {
+    assert.equal(await fileLeaks(clean, leaks), false);
+    chmodSync(parent, 0o700);
+    assert.equal(await fileLeaks(leaky, leaks), true);
+  } finally {
+    if (prev === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prev;
+    chmodSync(parent, 0o700);
+  }
 });

@@ -1,6 +1,7 @@
 import { realpathSync, statSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
-import { basename, extname, isAbsolute, relative, sep } from 'node:path';
+import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, extname, isAbsolute, join, relative, sep } from 'node:path';
 import { ensureSidecar } from './doc-text.js';
 
 // An execution run (bridge.js) writes the contact's files into state/outbox/<proposal id>/. Its FILES lines are only claims:
@@ -41,16 +42,27 @@ export function pickFiles(dir, paths, maxBytes = MAX_FILE_BYTES) {
   return { files, dropped };
 }
 
-// The secret guard over a file's text: csv/txt as is, xlsx through its doc-text rows (an unreadable workbook counts as a leak).
+// The secret guard over a file's text: csv/txt as is, xlsx through its doc-text rows. Fails closed: an unreadable workbook
+// or a truncated sidecar (rows never scanned) counts as a leak. The rows come from a copy converted in a private temp dir,
+// never from a <file>.rows.jsonl the execution run may have left next to it. sidecar: ensureSidecar options (tests).
 // ponytail: pdf, docx and images are not scanned (no text extractor here); add one if those ever carry generated text.
-export async function fileLeaks({ path }, leaks) {
+export async function fileLeaks({ path }, leaks, sidecar = {}) {
   const ext = extOf(path);
   if (ext === 'csv' || ext === 'txt') return leaks(await readFile(path, 'utf8'));
   if (ext !== 'xlsx') return false;
+  let tmp;
   try {
-    const side = await ensureSidecar(path);
-    return side ? leaks(await readFile(side, 'utf8')) : true;
+    tmp = await mkdtemp(join(tmpdir(), 'wa-scan-')); // 0700
+    const copy = join(tmp, 'scan.xlsx');
+    await copyFile(path, copy);
+    const side = await ensureSidecar(copy, sidecar);
+    if (!side) return true;
+    const text = await readFile(side, 'utf8');
+    return JSON.parse(text.trimEnd().split('\n').at(-1)).truncated === true || leaks(text);
   } catch {
     return true;
+  } finally {
+    // A cleanup failure only leaves a private temp copy behind: logged, never a verdict change nor a throw.
+    if (tmp) await rm(tmp, { recursive: true, force: true }).catch((e) => console.error(`fileLeaks: no pude borrar ${tmp}: ${e.code ?? e.message}`));
   }
 }

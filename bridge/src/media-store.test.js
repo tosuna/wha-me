@@ -143,3 +143,10 @@ test('indexedDocs lists every indexed document as { file: <day>/<file>, name, ch
   assert.deepEqual(indexedDocs(dir), [{ file: '2026-10-01/A1-lista sedes.xlsx', name: 'lista sedes.xlsx', chat: 'c@s.whatsapp.net', at: 1 }]);
   assert.deepEqual(indexedDocs(join(dir, 'missing')), []);
 });
+
+test('findSaved: two same-name documents of one chat in the same second are ambiguous -> null, never the first one', async () => {
+  const { dir, store } = setup();
+  await store.save({ id: 'D1', fileName: 'report.csv', at: AT, buf: Buffer.from('1'), chat: X });
+  await store.save({ id: 'D2', fileName: 'report.csv', at: AT, buf: Buffer.from('2'), chat: X });
+  assert.equal(findSaved({ dir, fileName: 'report.csv', at: AT, chat: X }), null);
+});

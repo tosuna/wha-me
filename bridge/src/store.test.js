@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createStore, historyFile, historyJid } from './store.js';
@@ -93,4 +93,18 @@ test('proposals: incrementing ids, status changes, persisted across instances', 
   assert.deepEqual(b.updateProposal(2, { status: 'done', report: 'r', files: ['a.csv'], finishedAt: 5 }), { id: 2, jid: 'c', contact: 'Bea', what: 'y', status: 'done', report: 'r', files: ['a.csv'], finishedAt: 5 });
   assert.equal(b.updateProposal(9, { status: 'done' }), null);
   assert.equal(createStore(dir, { initialState }).getProposals()[1].report, 'r');
+});
+
+test('addProposal: a failed save throws and leaves no proposal in memory (it would be gone after a restart)', { skip: process.getuid?.() === 0 && 'root ignores dir permissions' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wa-store-'));
+  const s = createStore(dir, { initialState });
+  s.addProposal({ what: 'x' });
+  chmodSync(dir, 0o500);
+  try {
+    assert.throws(() => s.addProposal({ what: 'y' }), /EACCES/);
+  } finally {
+    chmodSync(dir, 0o700);
+  }
+  assert.deepEqual(s.getProposals().map((p) => p.what), ['x']);
+  assert.equal(s.addProposal({ what: 'z' }).id, 2);
 });

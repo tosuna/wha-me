@@ -381,3 +381,16 @@ test('backfillDocs links the unambiguous cases (same at, or name in text within 
   const linked = topics.get(1).facts.filter((f) => f.docs?.length).map((f) => [f.text, f.docs.map((d) => d.name)]);
   assert.deepEqual(linked, [['Elio mandó un archivo', ['a.csv']], ['b.csv trae las sedes', ['b.csv']]]);
 });
+
+test('backfillDocs: a document matching facts in two topics is skipped even when one of those facts is itself ambiguous', () => {
+  const topics = createTopics({ profile: PROFILE, file: ':memory:', now: () => T0 });
+  const entries = [E('owner', 'x', T0 + 60 * 60 * 1000)];
+  topics.apply([
+    { op: 'new_topic', ref: 'u', title: 'Uno', msg: 0 }, { op: 'new_topic', ref: 'd', title: 'Dos', msg: 0 },
+    { op: 'add_fact', topic: 'u', text: 'a.csv y b.csv', msg: 0 }, // F1: matches A and B -> ambiguous fact
+    { op: 'add_fact', topic: 'd', text: 'a.csv solo', msg: 0 }, // F2: matches only A, but A also matches F1 (other topic)
+  ], { chat: ELIO, entries });
+  const docs = ['a.csv', 'b.csv'].map((name, i) => ({ file: `${DOC_DAY}/M${i}-${name}`, name, chat: ELIO.jid, at: T0 }));
+  topics.backfillDocs(docs, () => {});
+  assert.deepEqual(topics.get(2).facts.filter((f) => f.docs?.length), []);
+});

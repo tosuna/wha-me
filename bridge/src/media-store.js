@@ -56,13 +56,14 @@ export function createMediaStore({ dir }) {
 }
 
 // The file saved for a document named fileName in chat's message at `at` (transcript entries keep no message id): only a
-// file index.jsonl records for that chat and time. An unrecorded file is never returned. null if none.
+// file index.jsonl records for that chat and time. An unrecorded file is never returned. null if none, or if several match
+// (same name, chat and second): never guessed.
 export function findSaved({ dir, fileName, at, chat }) {
   if (!chat) return null;
   const folder = dayFolder(resolve(dir), at);
   const suffix = `-${safeFileName(fileName)}`;
-  const hit = readIndex(folder).find((e) => e.at === at && e.file.endsWith(suffix) && sameJid(e.chat) === sameJid(chat));
-  return hit ? join(folder, hit.file) : null;
+  const hits = readIndex(folder).filter((e) => e.at === at && e.file.endsWith(suffix) && sameJid(e.chat) === sameJid(chat));
+  return hits.length === 1 ? join(folder, hits[0].file) : null;
 }
 
 const DOC = /^\[documento: ([^\]]+)\]/;

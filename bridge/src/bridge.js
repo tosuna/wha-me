@@ -627,18 +627,33 @@ export function createBridge({
       store.addHandoff(jid, { type: handoff.type, blocking: handoff.blocking, summary: handoff.fields?.summary ?? '', at: clock.now().getTime(), shadow });
       if (handoff.blocking) notify({ title: 'wha-me: necesitas intervenir', message: `${shadow ? '(sombra) ' : ''}${contact.name}: ${summary}`, key: `handoff:${jid}:${handoff.type}:${summary}` });
     }
-    if (shadow) {
-      if (bubbles.length || handoff) await say(fmtDraft('sombra', jid, contact, { bubbles, handoff, implement: null }));
-    } else {
-      await deliver(jid, contact, bubbles);
-      if (handoff) await say(fmtHandoff(jid, contact, handoff));
-    }
-    for (const b of out.badProposals ?? []) await say(`PROPUESTA inválida · ${contact.name}: ${b.error}; se descartó, no se ejecuta.\n${b.raw}`);
+    // Persisted before anything is sent: a failed delivery must not lose them. Posted to the owner even then (finally);
+    // the delivery error still propagates to the run's completion handler. A failed write only drops that proposal.
+    const proposals = [];
+    const unsaved = [];
     for (const f of out.proposals ?? []) {
-      const p = store.addProposal({ jid, contact: contact.name, ...f, status: 'pending', createdAt: clock.now().getTime(), shadow });
-      run.event({ kind: 'proposal', status: 'pending', text: `propuesta ${p.id}: ${p.what}` });
-      await say(fmtProposal(p));
-      notify({ title: 'wha-me: propuesta', message: `${shadow ? '(sombra) ' : ''}propuesta ${p.id} · ${contact.name}: ${p.what}`, key: `proposal:${p.id}` });
+      try {
+        const p = store.addProposal({ jid, contact: contact.name, ...f, status: 'pending', createdAt: clock.now().getTime(), shadow });
+        run.event({ kind: 'proposal', status: 'pending', text: `propuesta ${p.id}: ${p.what}` });
+        proposals.push(p);
+      } catch (e) {
+        unsaved.push(`PROPUESTA no guardada · ${contact.name}: no pude guardar la propuesta "${String(f.what).split('\n')[0].slice(0, 120)}": ${e.message}`);
+      }
+    }
+    try {
+      if (shadow) {
+        if (bubbles.length || handoff) await say(fmtDraft('sombra', jid, contact, { bubbles, handoff, implement: null }));
+      } else {
+        await deliver(jid, contact, bubbles);
+        if (handoff) await say(fmtHandoff(jid, contact, handoff));
+      }
+    } finally {
+      for (const u of unsaved) await say(u);
+      for (const b of out.badProposals ?? []) await say(`PROPUESTA inválida · ${contact.name}: ${b.error}; se descartó, no se ejecuta.\n${b.raw}`);
+      for (const p of proposals) {
+        await say(fmtProposal(p));
+        notify({ title: 'wha-me: propuesta', message: `${shadow ? '(sombra) ' : ''}propuesta ${p.id} · ${contact.name}: ${p.what}`, key: `proposal:${p.id}` });
+      }
     }
   }
 
@@ -729,16 +744,23 @@ export function createBridge({
   }
 
   // An outbox file to the contact, then recorded like a document the owner sent: media store (chat index) + transcript line.
+  // A recording failure after the send says so: the contact already has the file, it must not look unsent.
   async function sendFile(jid, contact, f) {
+    let buffer;
+    let msgId;
     try {
-      const buffer = await readFile(f.path);
-      const msgId = await wa.sendDocument(jid, { buffer, fileName: f.name, mimetype: f.mimetype });
+      buffer = await readFile(f.path);
+      msgId = await wa.sendDocument(jid, { buffer, fileName: f.name, mimetype: f.mimetype });
+    } catch (e) {
+      return say(`no envié ${f.name} a ${contact.name}: ${e.message}`);
+    }
+    const at = clock.now().getTime();
+    try {
       store.addSentId(msgId);
-      const at = clock.now().getTime();
       await saveDocument({ id: msgId, fileName: f.name, at, buf: buffer, chat: jid });
       append(jid, { author: OWNER, text: `[documento: ${f.name}]`, at });
     } catch (e) {
-      await say(`no envié ${f.name} a ${contact.name}: ${e.message}`);
+      await say(`envié ${f.name} a ${contact.name}, pero no lo pude registrar: ${e.message}`);
     }
   }
 

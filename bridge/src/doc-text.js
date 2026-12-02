@@ -106,7 +106,7 @@ function flat(v) {
 const fillOf = (cell, theme) => (cell.fill?.type === 'pattern' && cell.fill.pattern !== 'none' ? colorOf(cell.fill.fgColor, theme) : null);
 
 // All sheets (hidden ones too) as sidecar line objects. The header is the first non-empty row; empty or repeated
-// header cells are named by their column letter.
+// header cells are named by their column letter (letter_2, _3... if that is taken too).
 export async function xlsxRows(path) {
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.readFile(path);
@@ -122,6 +122,7 @@ export async function xlsxRows(path) {
         for (let c = 1; c <= ws.columnCount; c++) {
           let h = flat(row.getCell(c).value).trim();
           if (!h || seen.has(h)) h = ws.getColumn(c).letter;
+          for (let i = 2, base = h; seen.has(h); i++) h = `${base}_${i}`; // the letter itself may be a header already
           seen.add(h);
           columns.push(h);
         }

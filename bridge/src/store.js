@@ -68,7 +68,7 @@ export function createStore(dir, { initialState }) {
     addProposal(p) {
       const stored = { id: (data.proposals.at(-1)?.id ?? 0) + 1, ...p };
       data.proposals.push(stored);
-      save();
+      try { save(); } catch (e) { data.proposals.pop(); throw e; } // never in memory without being on disk
       return stored;
     },
     // patch: status and, once executed (bridge.js), report, files, finishedAt. -> the updated proposal, or null for an unknown id.
