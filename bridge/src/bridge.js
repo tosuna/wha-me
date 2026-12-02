@@ -628,12 +628,18 @@ export function createBridge({
       if (handoff.blocking) notify({ title: 'wha-me: necesitas intervenir', message: `${shadow ? '(sombra) ' : ''}${contact.name}: ${summary}`, key: `handoff:${jid}:${handoff.type}:${summary}` });
     }
     // Persisted before anything is sent: a failed delivery must not lose them. Posted to the owner even then (finally);
-    // the delivery error still propagates to the run's completion handler.
-    const proposals = (out.proposals ?? []).map((f) => {
-      const p = store.addProposal({ jid, contact: contact.name, ...f, status: 'pending', createdAt: clock.now().getTime(), shadow });
-      run.event({ kind: 'proposal', status: 'pending', text: `propuesta ${p.id}: ${p.what}` });
-      return p;
-    });
+    // the delivery error still propagates to the run's completion handler. A failed write only drops that proposal.
+    const proposals = [];
+    const unsaved = [];
+    for (const f of out.proposals ?? []) {
+      try {
+        const p = store.addProposal({ jid, contact: contact.name, ...f, status: 'pending', createdAt: clock.now().getTime(), shadow });
+        run.event({ kind: 'proposal', status: 'pending', text: `propuesta ${p.id}: ${p.what}` });
+        proposals.push(p);
+      } catch (e) {
+        unsaved.push(`PROPUESTA no guardada · ${contact.name}: no pude guardar la propuesta "${String(f.what).split('\n')[0].slice(0, 120)}": ${e.message}`);
+      }
+    }
     try {
       if (shadow) {
         if (bubbles.length || handoff) await say(fmtDraft('sombra', jid, contact, { bubbles, handoff, implement: null }));
@@ -642,6 +648,7 @@ export function createBridge({
         if (handoff) await say(fmtHandoff(jid, contact, handoff));
       }
     } finally {
+      for (const u of unsaved) await say(u);
       for (const b of out.badProposals ?? []) await say(`PROPUESTA inválida · ${contact.name}: ${b.error}; se descartó, no se ejecuta.\n${b.raw}`);
       for (const p of proposals) {
         await say(fmtProposal(p));

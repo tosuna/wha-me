@@ -2601,6 +2601,17 @@ test('work run: a failed send to the contact still leaves the proposal persisted
   assert.ok(s.toSelf().includes(PROPUESTA_1()), s.toSelf().join('\n---\n'));
 });
 
+test('work run: a proposal that cannot be saved is reported; the others are still saved and posted; the contact still gets its reply', async () => {
+  const s = working({ contacts: AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c)), work: { ...WORK_OUT, proposals: [{ ...PROP, what: 'borrar todo' }, PROP] } });
+  const add = s.store.addProposal;
+  s.store.addProposal = (p) => { if (p.what === 'borrar todo') throw new Error('disco lleno'); return add(p); };
+  await triggered(s);
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso', 'ya revisé: el registro 12 sigue abierto', 'te preparo el cierre']);
+  assert.deepEqual(s.store.getProposals().map((p) => p.what), [PROP.what]);
+  assert.ok(s.toSelf().includes(PROPUESTA_1()), s.toSelf().join('\n---\n'));
+  assert.ok(s.toSelf().includes('PROPUESTA no guardada · Bea: no pude guardar la propuesta "borrar todo": disco lleno'), s.toSelf().join('\n---\n'));
+});
+
 test('work run: malformed proposals are reported, never stored; an APPROVE or IMPLEMENT is never acted on', async () => {
   const s = working({ work: { ...WORK_OUT, proposals: [], badProposals: [{ error: 'missing message', raw: 'PROPOSE:\nwhat: x' }], approve: { folios: ['X-1'] }, implement: { summary: 's', spec: 'x' } } });
   await triggered(s);

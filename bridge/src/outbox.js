@@ -62,6 +62,7 @@ export async function fileLeaks({ path }, leaks, sidecar = {}) {
   } catch {
     return true;
   } finally {
-    if (tmp) await rm(tmp, { recursive: true, force: true });
+    // A cleanup failure only leaves a private temp copy behind: logged, never a verdict change nor a throw.
+    if (tmp) await rm(tmp, { recursive: true, force: true }).catch((e) => console.error(`fileLeaks: no pude borrar ${tmp}: ${e.code ?? e.message}`));
   }
 }

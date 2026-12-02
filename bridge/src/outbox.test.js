@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ExcelJS from 'exceljs';
@@ -64,4 +64,23 @@ test('fileLeaks (xlsx): a sidecar truncated by its size cap counts as a leak (th
   const f = await workbook(join(box, 'r.xlsx'), 'limpio', 50);
   assert.equal(await fileLeaks(f, leaks, { maxSidecarBytes: 1000 }), true);
   assert.equal(await fileLeaks(f, leaks), false);
+});
+
+test('fileLeaks (xlsx): a failed cleanup of the private temp copy never changes the verdict nor throws', { skip: process.getuid?.() === 0 && 'root ignores dir permissions' }, async () => {
+  const box = mkdtempSync(join(tmpdir(), 'wa-outbox-'));
+  const parent = mkdtempSync(join(tmpdir(), 'wa-tmp-'));
+  const clean = await workbook(join(box, 'ok.xlsx'), 'limpio');
+  const leaky = await workbook(join(box, 'r.xlsx'), 'ghp_FAKEFAKEFAKE');
+  const guard = createSecretGuard({ readFile: () => '' });
+  const leaks = (text) => { chmodSync(parent, 0o500); return guard(text); }; // the temp copy can no longer be removed
+  const prev = process.env.TMPDIR;
+  process.env.TMPDIR = parent;
+  try {
+    assert.equal(await fileLeaks(clean, leaks), false);
+    chmodSync(parent, 0o700);
+    assert.equal(await fileLeaks(leaky, leaks), true);
+  } finally {
+    process.env.TMPDIR = prev;
+    chmodSync(parent, 0o700);
+  }
 });
