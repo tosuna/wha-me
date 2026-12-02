@@ -80,7 +80,8 @@ test('fileLeaks (xlsx): a failed cleanup of the private temp copy never changes 
     chmodSync(parent, 0o700);
     assert.equal(await fileLeaks(leaky, leaks), true);
   } finally {
-    process.env.TMPDIR = prev;
+    if (prev === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prev;
     chmodSync(parent, 0o700);
   }
 });
