@@ -163,3 +163,22 @@ export function parseJobOutput(text) {
   if (result === 'deployed' && !out.length) fail('USER_MESSAGE needs at least one bubble when RESULT is deployed');
   return { result, report: section(ls, p, u).join('\n').trim(), bubbles: out };
 }
+
+export const EXECUTION_RESULTS = ['done', 'partial', 'failed'];
+
+// An execution run (an approved proposal carried out, bridge.js): RESULT / REPORT / FILES (one absolute path per line, or
+// `none`) / USER_MESSAGE (bubbles or `(none)`). The paths are only claims: the bridge confines them to the outbox (outbox.js).
+export function parseExecutionOutput(text) {
+  const ls = lines(text);
+  const r = findLabel(ls, 'RESULT');
+  const result = r === -1 ? undefined : inline(ls[r]);
+  if (!EXECUTION_RESULTS.includes(result)) fail(`RESULT must be one of ${EXECUTION_RESULTS.join('|')}, got ${JSON.stringify(result)}`);
+  const p = requireLabel(ls, 'REPORT', r + 1);
+  const f = requireLabel(ls, 'FILES', p + 1);
+  const u = requireLabel(ls, 'USER_MESSAGE', f + 1);
+  const report = section(ls, p, f).join('\n').trim();
+  if (!report) fail('REPORT is empty');
+  const files = section(ls, f, u).map((l) => l.trim()).filter(Boolean);
+  if (!files.length || (files.includes('none') && files.length > 1)) fail('FILES must list one path per line or be "none"');
+  return { result, report, files: files[0] === 'none' ? [] : files, bubbles: bubbles(section(ls, u, -1)) };
+}

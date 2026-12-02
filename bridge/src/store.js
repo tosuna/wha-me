@@ -28,6 +28,14 @@ export function createStore(dir, { initialState }) {
     renameSync(`${file}.tmp`, file);
   }
 
+  function updateProposal(id, patch) {
+    const p = data.proposals.find((x) => x.id === id);
+    if (!p) return null;
+    Object.assign(p, patch);
+    save();
+    return p;
+  }
+
   const record = (jid, entry) => appendFileSync(historyFile(dir, jid), `${JSON.stringify(entry)}\n`);
 
   return {
@@ -63,13 +71,8 @@ export function createStore(dir, { initialState }) {
       save();
       return stored;
     },
-    // -> the updated proposal, or null for an unknown id.
-    setProposalStatus(id, status) {
-      const p = data.proposals.find((x) => x.id === id);
-      if (!p) return null;
-      p.status = status;
-      save();
-      return p;
-    },
+    // patch: status and, once executed (bridge.js), report, files, finishedAt. -> the updated proposal, or null for an unknown id.
+    updateProposal,
+    setProposalStatus: (id, status) => updateProposal(id, { status }),
   };
 }

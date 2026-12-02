@@ -191,6 +191,7 @@ bridge = createBridge({
   feedback, learner: createLearner({ profile, feedback, agent, healthUrls: knowledge.healthUrls, tenants: knowledge.tenants, repoDir: dirname(BRIDGE), proposalsDir: join(stateDir, 'proposals'), leaks }),
   portalLink: () => loginLink(stateDir), requests, stageLock,
   hasInfra: (c) => Object.hasOwn(knowledge.tenants, c.tenant ?? '') && !!knowledge.tenants[c.tenant].infra,
+  outboxDir: join(stateDir, 'outbox'), saveDocument: createMediaStore({ dir: join(stateDir, 'media') }).save,
 });
 const steps = {
   ...DEFAULT_STEPS, plan: createPlanStep({ profile, workspace, pipeline: pipelineConfig, runStep: agent.runStep, prodCode, requests }),

@@ -240,6 +240,8 @@ export async function connectWa({
     sendText: async (jid, text, { quoted } = {}) => (await sock.sendMessage(jid, { text }, quoted ? { quoted } : undefined)).key.id,
     // buffer: a webp file, re-uploaded by Baileys.
     sendSticker: async (jid, buffer) => (await sock.sendMessage(jid, { sticker: buffer })).key.id,
+    // An executed proposal's file (bridge.js), uploaded by Baileys.
+    sendDocument: async (jid, { buffer, fileName, mimetype }) => (await sock.sendMessage(jid, { document: buffer, fileName, mimetype })).key.id,
     fetchGroups: () => sock.groupFetchAllParticipating(),
     sendPresence: (jid, type) => sock.sendPresenceUpdate(type, jid),
     markRead: (keys) => sock.readMessages(keys),

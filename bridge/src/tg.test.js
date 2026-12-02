@@ -148,4 +148,5 @@ test('connectTg: markRead marks up to the newest key; presence types now and aga
     ['read', '42', 9], ['invoke', 'messages.SetTyping', '42'], ['invoke', 'messages.SetTyping', '42'],
   ]);
   await assert.rejects(tg.sendSticker('tg:42', Buffer.alloc(1)), /stickers not supported on Telegram/);
+  await assert.rejects(tg.sendDocument('tg:42', { buffer: Buffer.alloc(1), fileName: 'a.csv', mimetype: 'text/csv' }), /documents not supported on Telegram/);
 });

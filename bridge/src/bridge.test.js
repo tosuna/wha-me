@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createStageLock } from './pipeline.js';
 import { ARCHIVE_BATCH, ARCHIVE_QUIET_MS, canonicalChat, createBridge, knownPeopleOf, personKey } from './bridge.js';
 import { createNotifier } from './notify.js';
+import { createMediaStore, findSaved } from './media-store.js';
 import { parseAgentOutput, parseJobOutput } from './core/parse.js';
 import { applyCommand } from './core/state.js';
 import { skillDir } from './agent.js';
@@ -62,6 +63,7 @@ function fakeCore(over = {}) {
     },
     parseAgentOutput: (text) => JSON.parse(text),
     parseJobOutput: (text) => JSON.parse(text),
+    parseExecutionOutput: (text) => JSON.parse(text),
     initialState: () => ({ paused: false, locked: false, shadow: true }),
     applyCommand(state, text) {
       const m = { '/pausa': { paused: true }, '/sigue': { paused: false }, '/desbloquear': { locked: false }, '/sombra off': { shadow: false } }[text];
@@ -71,7 +73,7 @@ function fakeCore(over = {}) {
   };
 }
 
-function setup({ core = {}, state = {}, reply, job, trace = [], jobSim, snaps = [], dir = mkdtempSync(join(tmpdir(), 'wa-bridge-')), topics, topicLines, archiveRun, memoryChats = [], links = [], tracer, notify, runLog, actions, feedback, learner, contacts: cs = contacts, groups = {}, portalLink, requests, stageLock, seenChats = createSeenChats({ file: join(dir, 'seen-chats.json') }), investigation, work, hasInfra, preflight = async () => ({}) } = {}) {
+function setup({ core = {}, state = {}, reply, job, trace = [], jobSim, snaps = [], dir = mkdtempSync(join(tmpdir(), 'wa-bridge-')), topics, topicLines, archiveRun, memoryChats = [], links = [], tracer, notify, runLog, actions, feedback, learner, contacts: cs = contacts, groups = {}, portalLink, requests, stageLock, seenChats = createSeenChats({ file: join(dir, 'seen-chats.json') }), investigation, work, execution, hasInfra, preflight = async () => ({}) } = {}) {
   const log = [];
   const logs = [];
   const alerts = [];
@@ -97,9 +99,10 @@ function setup({ core = {}, state = {}, reply, job, trace = [], jobSim, snaps = 
     sendPresence: async (jid, type) => { log.push(['presence', jid, type]); },
     sendText: async (jid, text, opts) => { log.push(['send', jid, text, ...(opts ? [opts] : [])]); return `B${++sent}`; },
     sendSticker: async (jid, buffer) => { log.push(['sticker', jid, buffer]); return `B${++sent}`; },
+    sendDocument: async (jid, doc) => { log.push(['document', jid, doc]); return `B${++sent}`; },
     fetchGroups: async () => { if (groups instanceof Error) throw groups; return groups; },
   };
-  const calls = { reply: [], job: [], jobSim: [], recall: [], archive: [], investigation: [], work: [] };
+  const calls = { reply: [], job: [], jobSim: [], recall: [], archive: [], investigation: [], work: [], execution: [] };
   const realTopics = topics ?? createTopics({ profile: PROFILE, file: ':memory:', now: () => t });
   topics = { ...realTopics, recall: (q) => { calls.recall.push(q); return topicLines ?? realTopics.recall(q); } };
   const agent = {
@@ -122,6 +125,11 @@ function setup({ core = {}, state = {}, reply, job, trace = [], jobSim, snaps = 
       const r = await (typeof work === 'function' ? work(arg) : work);
       return { result: JSON.stringify(r ?? { bubbles: ['listo'], handoff: null, implement: null, proposals: [], badProposals: [] }), costUsd: 0.5, calls: [] };
     },
+    runExecution: async (arg) => {
+      calls.execution.push(arg);
+      const r = await (typeof execution === 'function' ? execution(arg) : execution);
+      return JSON.stringify(r ?? { result: 'done', report: 'ok', files: [], bubbles: ['listo'] });
+    },
   };
   const c = fakeCore(core);
   const store = createStore(dir, { initialState: c.initialState });
@@ -130,7 +138,7 @@ function setup({ core = {}, state = {}, reply, job, trace = [], jobSim, snaps = 
   const leaks = createSecretGuard({ readFile: () => `//npm.pkg.github.com/:_authToken=${NPM_TOKEN}\n`, secrets: [PORTAL_TOKEN] });
   const archiver = createArchivist({ profile: PROFILE, topics, run: archiveRun ?? (async () => ({ ops: [], costUsd: 0.001 })), leaks, now: () => t });
   const archivist = { archive: (a) => { calls.archive.push(a); return archiver.archive(a); } };
-  const make = () => createBridge({ profile: PROFILE, workspace: { root: ROOT }, wa, store, agent, clock, contacts: cs, selfJid: SELF, core: c, health, leaks, topics, archivist, memoryChats: { list: () => memoryChats }, contactLinks: { list: () => links }, trace: tracer, notify: notify ?? ((a) => alerts.push(a)), runLog, actions, feedback, learner, portalLink, requests, stageLock, seenChats, hasInfra, preflight, log: (...a) => logs.push(a.join(' ')) });
+  const make = () => createBridge({ profile: PROFILE, workspace: { root: ROOT }, wa, store, agent, clock, contacts: cs, selfJid: SELF, core: c, health, leaks, topics, archivist, memoryChats: { list: () => memoryChats }, contactLinks: { list: () => links }, trace: tracer, notify: notify ?? ((a) => alerts.push(a)), runLog, actions, feedback, learner, portalLink, requests, stageLock, seenChats, hasInfra, preflight, outboxDir: join(dir, 'outbox'), saveDocument: createMediaStore({ dir: join(dir, 'media') }).save, log: (...a) => logs.push(a.join(' ')) });
   const bridge = make();
   let m = 0;
   const msg = (chatJid, text, extra = {}) =>
@@ -2600,11 +2608,21 @@ test('work run: a second trigger while it runs is skipped with a log line', asyn
   assert.ok(s.logs.some((l) => /Bea.*trabajo 1 en curso/.test(l)));
 });
 
-test('work run: tenant with infra -> AWS preflight; expired -> waits like an investigation', async () => {
-  const s = working({ hasInfra: () => true, preflight: async () => { throw new Error('Token has expired'); } });
+test('work run: tenant with infra -> AWS preflight; expired -> runs without infra, tells the owner and notifies with a stable key', async () => {
+  const s = working({ hasInfra: () => true, preflight: async () => { throw new Error('Token has expired\nrun aws login'); } });
   await triggered(s);
-  assert.equal(s.calls.work.length, 0);
-  assert.match(s.toSelf().at(-1), /^TRABAJO en espera · Bea: la sesión de AWS se venció/);
+  assert.equal(s.calls.work.length, 1);
+  assert.equal(s.calls.work[0].infra, false);
+  assert.ok(s.toSelf().includes('TRABAJO 1 · Bea: la sesión de AWS se venció (Token has expired); sigue sin las herramientas de infraestructura. Corre `aws login` en la Mac para recuperarlas.'));
+  assert.ok(!s.toSelf().some((m) => /TRABAJO en espera/.test(m)));
+  assert.deepEqual(s.alerts.filter((a) => a.key === 'work-aws'), [{ title: 'wha-me', message: 'AWS vencido: trabajo sin infraestructura', key: 'work-aws' }]);
+});
+
+test('work run: AWS valid -> runs with infra (no infra flag)', async () => {
+  const s = working({ hasInfra: () => true });
+  await triggered(s);
+  assert.equal(s.calls.work.length, 1);
+  assert.equal(s.calls.work[0].infra, undefined);
 });
 
 test('PROPOSE in a normal reply run is ignored with a log line', async () => {
@@ -2614,19 +2632,20 @@ test('PROPOSE in a normal reply run is ignored with a log line', async () => {
   assert.ok(s.logs.some((l) => /Bea.*PROPOSE ignorado/.test(l)));
 });
 
-test('/propuesta: list, approve (execution not wired yet), reject, wrong state, unknown n, bad args', async () => {
+test('/propuesta: list, approve (executes it), reject, wrong state, unknown n, bad args', async () => {
   const s = working({ work: { ...WORK_OUT, proposals: [PROP, { ...PROP, what: 'otra cosa' }] } });
   await triggered(s);
   await self(s, '/propuesta');
   assert.equal(s.toSelf().at(-1), 'propuestas pendientes:\n1 · Bea · cerrar el registro 12 en la tabla ordenes\n2 · Bea · otra cosa');
   await self(s, '/propuesta si 1');
-  assert.equal(s.toSelf().at(-1), 'propuesta 1 aprobada; la ejecución todavía no está conectada');
-  assert.equal(s.store.getProposals()[0].status, 'approved');
+  assert.match(s.toSelf().at(-1), /^\[sombra\] EJECUTANDO 1 · Bea: cerrar el registro 12/);
+  await s.bridge.executionIdle();
+  assert.equal(s.store.getProposals()[0].status, 'done');
   await self(s, '/propuesta no 2');
   assert.equal(s.toSelf().at(-1), 'listo, descarté la propuesta 2 (Bea)');
   assert.equal(s.store.getProposals()[1].status, 'rejected');
   await self(s, '/propuesta no 1');
-  assert.equal(s.toSelf().at(-1), 'la propuesta 1 ya está aprobada');
+  assert.equal(s.toSelf().at(-1), 'la propuesta 1 ya está ejecutada');
   await self(s, '/propuesta si 9');
   assert.equal(s.toSelf().at(-1), 'no hay propuesta 9; manda /propuesta para ver las pendientes');
   await self(s, '/propuesta quizas');
@@ -2642,5 +2661,141 @@ test('a proposal survives a restart: a new store and bridge still list and appro
   const again = setup({ dir: s.dir, contacts: AUTO_CONTACTS });
   assert.equal(again.store.getProposals()[0].status, 'pending');
   await self(again, '/propuesta si 1');
-  assert.equal(again.toSelf().at(-1), 'propuesta 1 aprobada; la ejecución todavía no está conectada');
+  assert.match(again.toSelf().at(-1), /^\[sombra\] EJECUTANDO 1 · Bea/);
+  await again.bridge.executionIdle();
+  assert.equal(again.store.getProposals()[0].status, 'done');
+});
+
+// --- execution: /propuesta si <n> runs the approved plan with the owner's tools; the contact hears only about a success ---
+
+const LIVE_BEA = contacts.map((c) => (c.jid === BEA ? { ...c, live: true } : c));
+const addProp = (s, over = {}) => s.store.addProposal({ jid: BEA, contact: 'Bea', ...PROP, files: 'reporte.csv', status: 'pending', createdAt: 0, shadow: false, ...over });
+// An execution run that writes `files` ({ name: body }) into its outbox and claims them (plus `extra` claimed paths).
+const writes = (files, out = {}, extra = []) => (arg) => {
+  for (const [name, body] of Object.entries(files)) writeFileSync(join(arg.outbox, name), body);
+  return { result: 'done', report: '1. UPDATE: 1 fila\n2. verificado', files: [...Object.keys(files).map((n) => join(arg.outbox, n)), ...extra], bubbles: ['listo, ya quedó cerrado', 'te mando el reporte'], ...out };
+};
+const approve = async (s, n = 1) => { await self(s, `/propuesta si ${n}`); await s.bridge.executionIdle(); };
+
+test('execution (live): start + report to the owner, USER_MESSAGE and the file to the contact; saved to media and the transcript', async () => {
+  const runLog = fakeRunLog();
+  const s = setup({ contacts: LIVE_BEA, runLog, execution: writes({ 'reporte.csv': 'id,estado\n12,cerrado\n' }) });
+  s.store.appendTranscript(BEA, { author: 'CONTACTO', text: 'CANARY_CHAT_77', at: s.now() });
+  addProp(s);
+  await self(s, '/propuesta si 1');
+  assert.equal(s.toSelf().at(-1), 'EJECUTANDO 1 · Bea: cerrar el registro 12 en la tabla ordenes\nLo ves en vivo con: tail -f ~/Library/Logs/wha-me.log | grep "ejecuta Bea"');
+  assert.equal(s.store.getProposals()[0].status, 'running');
+  await s.bridge.executionIdle();
+  // Only the approved proposal goes to the run: no transcript, topics or other chat text.
+  const [arg] = s.calls.execution;
+  assert.equal(arg.outbox, join(s.dir, 'outbox', '1'));
+  assert.equal(arg.proposal.what, PROP.what);
+  assert.ok(!JSON.stringify(arg).includes('CANARY_CHAT_77'));
+  assert.equal(s.toSelf().at(-1), `EJECUCIÓN 1 · Bea · done\n1. UPDATE: 1 fila\n2. verificado\nArchivos: reporte.csv`);
+  assert.deepEqual(s.toContact(BEA), ['listo, ya quedó cerrado', 'te mando el reporte']);
+  const docs = s.log.filter((l) => l[0] === 'document');
+  assert.deepEqual(docs.map(([, jid, d]) => [jid, d.fileName, d.mimetype, String(d.buffer)]), [[BEA, 'reporte.csv', 'text/csv', 'id,estado\n12,cerrado\n']]);
+  const entry = s.store.getTranscript(BEA).at(-1);
+  assert.deepEqual({ author: entry.author, text: entry.text, bot: entry.bot }, { author: PROFILE.tag, text: '[documento: reporte.csv]', bot: undefined });
+  assert.ok(findSaved({ dir: join(s.dir, 'media'), fileName: 'reporte.csv', at: entry.at, chat: BEA }));
+  const p = s.store.getProposals()[0];
+  // outputFiles: the accepted files (real paths); files stays the approved plan's text.
+  assert.deepEqual([p.status, p.report, p.outputFiles.map((f) => f.split('/').at(-1)), typeof p.finishedAt, p.files], ['done', '1. UPDATE: 1 fila\n2. verificado', ['reporte.csv'], 'number', 'reporte.csv']);
+  assert.equal(runLog.runs[0].kind, 'execution');
+  assert.equal(runLog.runs[0].finished.outcome, 'done');
+});
+
+test('execution (shadow): the effect runs; the contact part is a [sombra] draft listing the files, nothing is sent', async () => {
+  const s = setup({ execution: writes({ 'reporte.csv': 'a\n' }) });
+  addProp(s, { shadow: true });
+  await self(s, '/propuesta si 1');
+  assert.equal(s.toSelf().at(-1), '[sombra] EJECUTANDO 1 · Bea: cerrar el registro 12 en la tabla ordenes\nEl efecto es real; lo que va al contacto queda como borrador.\nLo ves en vivo con: tail -f ~/Library/Logs/wha-me.log | grep "ejecuta Bea"');
+  await s.bridge.executionIdle();
+  assert.equal(s.calls.execution.length, 1);
+  assert.equal(s.toSelf().at(-1), '[sombra · WA] → Bea:\n\nlisto, ya quedó cerrado\n\nte mando el reporte\n\nArchivos: reporte.csv');
+  assert.deepEqual(s.toContact(BEA), []);
+  assert.equal(s.log.filter((l) => l[0] === 'document').length, 0);
+});
+
+for (const result of ['failed', 'partial']) {
+  test(`execution ${result}: nothing reaches the contact; the owner gets the report and a desktop alert`, async () => {
+    const s = setup({ contacts: LIVE_BEA, execution: writes({ 'reporte.csv': 'a\n' }, { result, report: 'paso 1 falló: tabla no existe' }) });
+    addProp(s);
+    await approve(s);
+    assert.equal(s.toSelf().at(-1), `EJECUCIÓN 1 · Bea · ${result}\npaso 1 falló: tabla no existe\nArchivos: reporte.csv`);
+    assert.deepEqual(s.toContact(BEA), []);
+    assert.equal(s.log.filter((l) => l[0] === 'document').length, 0);
+    assert.equal(s.store.getProposals()[0].status, result);
+    assert.ok(s.alerts.some((a) => a.message === `propuesta 1 · Bea · ${result}: paso 1 falló: tabla no existe`));
+  });
+}
+
+test('execution: a crash or unreadable output -> status unknown, nothing to the contact, the owner is told to check by hand', async () => {
+  const s = setup({ contacts: LIVE_BEA, execution: () => { throw new Error('claude timed out after 3600000 ms'); } });
+  addProp(s);
+  await approve(s);
+  assert.equal(s.store.getProposals()[0].status, 'unknown');
+  assert.equal(s.toSelf().at(-1), 'EJECUCIÓN 1 · Bea · unknown\nclaude timed out after 3600000 ms\nRevisa a mano: pudo haber hecho cambios.');
+  assert.deepEqual(s.toContact(BEA), []);
+  assert.ok(s.alerts.some((a) => /propuesta 1 · Bea · unknown/.test(a.message)));
+});
+
+test('execution: files outside the outbox or with a disallowed extension are dropped and reported, never sent', async () => {
+  const outside = join(mkdtempSync(join(tmpdir(), 'wa-out-')), 'otro.csv');
+  writeFileSync(outside, 'x\n');
+  const s = setup({ contacts: LIVE_BEA, execution: writes({ 'reporte.csv': 'a\n', 'script.sh': 'echo' }, {}, [outside]) });
+  addProp(s);
+  await approve(s);
+  const report = s.toSelf().find((m) => m.startsWith('EJECUCIÓN 1'));
+  assert.match(report, /\nArchivos: reporte\.csv\nDescartados:\n.*script\.sh \(extensión no permitida\)\n.*otro\.csv \(fuera del outbox\)$/);
+  assert.deepEqual(s.log.filter((l) => l[0] === 'document').map((l) => l[2].fileName), ['reporte.csv']);
+});
+
+test('execution: the secret guard blocks a csv carrying a token pattern; the message still goes, the owner is alerted', async () => {
+  const s = setup({ contacts: LIVE_BEA, execution: writes({ 'reporte.csv': 'a\n', 'claves.csv': 'id,clave\n1,ghp_FAKEFAKEFAKE\n' }) });
+  addProp(s);
+  await approve(s);
+  assert.deepEqual(s.log.filter((l) => l[0] === 'document').map((l) => l[2].fileName), ['reporte.csv']);
+  assert.ok(s.toSelf().some((m) => m.startsWith('ALERT · outbound message blocked') && m.includes('claves.csv')));
+  assert.deepEqual(s.toContact(BEA), ['listo, ya quedó cerrado', 'te mando el reporte']);
+});
+
+test('execution: one at a time; approving another meanwhile leaves it pending and says so', async () => {
+  let release;
+  // The first run waits for release(); the second ends at once.
+  const s = setup({ execution: () => (release ? undefined : new Promise((r) => { release = r; })) });
+  addProp(s);
+  addProp(s, { what: 'otra cosa' });
+  await self(s, '/propuesta si 1');
+  await self(s, '/propuesta si 2');
+  assert.equal(s.toSelf().at(-1), 'ya hay una ejecución en curso (propuesta 1); vuelve a aprobar la 2 cuando termine');
+  assert.equal(s.store.getProposals()[1].status, 'pending');
+  await self(s, '/propuesta');
+  assert.equal(s.toSelf().at(-1), 'propuestas pendientes:\n1 · Bea · cerrar el registro 12 en la tabla ordenes · en ejecución\n2 · Bea · otra cosa');
+  while (!release) await new Promise((r) => setImmediate(r)); // the run starts after its outbox is created
+  release({ result: 'done', report: 'ok', files: [], bubbles: [] });
+  await s.bridge.executionIdle();
+  assert.equal(s.calls.execution.length, 1);
+  await approve(s, 2);
+  assert.equal(s.calls.execution.length, 2);
+});
+
+test('execution: a proposal left running by a restart becomes unknown and is never re-run', async () => {
+  const s = setup();
+  addProp(s, { status: 'running' });
+  const again = setup({ dir: s.dir });
+  await again.bridge.restorePending();
+  assert.equal(again.store.getProposals()[0].status, 'unknown');
+  assert.ok(again.toSelf().includes('EJECUCIÓN 1 quedó en estado desconocido tras un reinicio; revisa a mano'));
+  assert.equal(again.calls.execution.length, 0);
+  await self(again, '/propuesta si 1');
+  assert.equal(again.toSelf().at(-1), 'la propuesta 1 ya está en estado desconocido');
+});
+
+test('/propuesta <n>: a finished one shows its status, report and files', async () => {
+  const s = setup({ execution: writes({ 'reporte.csv': 'a\n' }) });
+  addProp(s);
+  await approve(s);
+  await self(s, '/propuesta 1');
+  assert.equal(s.toSelf().at(-1), 'PROPUESTA 1 · Bea · ejecutada\nQué: cerrar el registro 12 en la tabla ordenes\nReporte:\n1. UPDATE: 1 fila\n2. verificado\nArchivos: reporte.csv');
 });

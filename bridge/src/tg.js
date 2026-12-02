@@ -118,6 +118,8 @@ export async function connectTg({
     sendText: async (jid, text, { quoted } = {}) =>
       `${jid}:${(await client.sendMessage(peerOf(jid), { message: text, ...(quoted && { replyTo: quoted.key.id }) })).id}`,
     sendSticker: async () => { throw new Error('stickers not supported on Telegram'); },
+    // ponytail: gramjs needs a named CustomFile for a buffer; add it when a Telegram contact needs executed files.
+    sendDocument: async () => { throw new Error('documents not supported on Telegram'); },
     sendPresence: async (jid) => {
       await typing(jid);
       setTimer(() => typing(jid).catch(() => {}), TYPING_AGAIN_MS).unref?.();

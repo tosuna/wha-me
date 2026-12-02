@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseAgentOutput, parseJobOutput } from './parse.js';
+import { parseAgentOutput, parseExecutionOutput, parseJobOutput } from './parse.js';
 
 test('bubbles split by ---, none blocks', () => {
   const out = parseAgentOutput('REPLY:\nhola\n---\nya quedó\nsegunda linea\nHANDOFF: none\nIMPLEMENT: none\n');
@@ -269,3 +269,43 @@ test('a PROPOSE-looking line inside the IMPLEMENT spec is spec text', () => {
   assert.deepEqual(out.proposals, []);
   assert.equal(out.implement.spec, 'PROPOSE:\nwhat: y');
 });
+
+// --- execution runs (bridge.js: an approved proposal carried out) ---
+
+test('execution output: result, report, files and bubbles', () => {
+  const out = parseExecutionOutput([
+    'RESULT: done',
+    'REPORT:',
+    '1. ran the update: 1 row changed',
+    '2. checked: estado = 2',
+    'FILES:',
+    '/tmp/outbox/7/reporte.xlsx',
+    '/tmp/outbox/7/resumen.csv',
+    'USER_MESSAGE:',
+    'listo, ya quedó cerrado',
+    '---',
+    'te mando el reporte',
+  ].join('\n'));
+  assert.deepEqual(out, {
+    result: 'done',
+    report: '1. ran the update: 1 row changed\n2. checked: estado = 2',
+    files: ['/tmp/outbox/7/reporte.xlsx', '/tmp/outbox/7/resumen.csv'],
+    bubbles: ['listo, ya quedó cerrado', 'te mando el reporte'],
+  });
+});
+
+test('execution output: FILES none and USER_MESSAGE (none)', () => {
+  const out = parseExecutionOutput('RESULT: failed\nREPORT: step 1 failed: table not found\nFILES: none\nUSER_MESSAGE: (none)');
+  assert.deepEqual(out, { result: 'failed', report: 'step 1 failed: table not found', files: [], bubbles: [] });
+});
+
+for (const [why, text, re] of [
+  ['bad result', 'RESULT: deployed\nREPORT: x\nFILES: none\nUSER_MESSAGE: (none)', /RESULT must be one of done\|partial\|failed/],
+  ['missing FILES', 'RESULT: done\nREPORT: x\nUSER_MESSAGE: hola', /missing "FILES:"/],
+  ['empty FILES', 'RESULT: done\nREPORT: x\nFILES:\nUSER_MESSAGE: hola', /FILES/],
+  ['none mixed with paths', 'RESULT: done\nREPORT: x\nFILES:\nnone\n/tmp/a.csv\nUSER_MESSAGE: hola', /FILES/],
+  ['empty report', 'RESULT: done\nREPORT:\nFILES: none\nUSER_MESSAGE: hola', /REPORT is empty/],
+  ['no USER_MESSAGE', 'RESULT: done\nREPORT: x\nFILES: none', /missing "USER_MESSAGE:"/],
+]) {
+  test(`execution output malformed: ${why}`, () => assert.throws(() => parseExecutionOutput(text), re));
+}

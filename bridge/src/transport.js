@@ -13,6 +13,7 @@ export function createRouter({ wa, tg = null }) {
     onMessage: (cb) => { wa.onMessage(cb); tg?.onMessage(cb); },
     sendText: async (jid, ...rest) => pick(jid).sendText(jid, ...rest),
     sendSticker: async (jid, buffer) => pick(jid).sendSticker(jid, buffer),
+    sendDocument: async (jid, doc) => pick(jid).sendDocument(jid, doc),
     sendPresence: async (jid, type) => pick(jid).sendPresence(jid, type),
     // One chat's keys per call (bridge.js unread); Telegram keys carry their tg: remoteJid like WhatsApp's.
     markRead: async (keys) => pick(keys[0]?.remoteJid).markRead(keys),

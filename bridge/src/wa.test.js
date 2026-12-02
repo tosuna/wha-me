@@ -642,3 +642,15 @@ test('sendSticker sends the webp buffer as a sticker and returns the message id'
   assert.equal(await api.sendSticker(BEA, webp), 'K1');
   assert.deepEqual(sent, [[BEA, { sticker: webp }]]);
 });
+
+test('sendDocument sends the buffer as a document with its name and mimetype and returns the message id', async () => {
+  const sent = [];
+  const w = fakeWa();
+  await tick();
+  Object.assign(w.last(), { sendMessage: async (jid, content) => { sent.push([jid, content]); return { key: { id: 'D1' } }; } });
+  w.emit({ connection: 'open' });
+  const api = await w.p;
+  const buffer = Buffer.from('a,b\n1,2\n');
+  assert.equal(await api.sendDocument(BEA, { buffer, fileName: 'reporte.csv', mimetype: 'text/csv' }), 'D1');
+  assert.deepEqual(sent, [[BEA, { document: buffer, fileName: 'reporte.csv', mimetype: 'text/csv' }]]);
+});
