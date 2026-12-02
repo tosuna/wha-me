@@ -95,6 +95,8 @@ Then talk to the bridge from your self-chat:
 | `/portal` | Sends the portal login link (needs `npm --prefix bridge run tunnel` running). |
 | `/simular <contact name>` | You write as that contact in the self-chat and see what the agent would answer and decide; nothing is sent. `/simular fin` ends it. |
 | `/aprender` | Proposes edits to the skill's voice and contact notes from your corrections; `/aprender si` applies, `/aprender no` discards. |
+| `/investigar` | Lists open investigations and work runs; `/investigar si <n>` sends an investigation draft, `/investigar no <n>` discards it, `/investigar <n>` retries one waiting for AWS or failed. |
+| `/propuesta` | Lists pending work-run proposals; `/propuesta si <n>` approves one, `/propuesta no <n>` discards it. Approving only marks it for now: execution is not wired yet. |
 
 Other scripts in `bridge/package.json`: `portal` (the portal alone), `tunnel` (a Cloudflare quick tunnel to the portal),
 `seed-memory`, `setup:stt`, `login:tg` (see [Telegram](#telegram)).
@@ -135,6 +137,17 @@ A link shares the memory under the WhatsApp contact's identity; unlinking splits
   `knowledge.tenants.<tenant>.infra` in the config and a valid AWS CLI session on the Mac). Shadow or live, its reply is
   only a draft in the self-chat: `/investigar si <n>` sends it, `/investigar no <n>` discards it, `/investigar <n>`
   retries one waiting for AWS or failed, `/investigar` lists the open ones. Drafts live in memory: a restart drops them.
+- `autonomous` (optional): `true` lets the agent serve this contact on its own. A reply run that ends with an `action`,
+  `follow-up`, `unknown`, `bug` or `outage` handoff launches, in the background, a READ-ONLY work run instead of an
+  investigation (one per chat at a time; same model, effort, 20 min and budget). It reads the transcript, the topic
+  memory, the chat's documents, the code and the database, plus the infra MCP when the tenant has `infra` (then it also
+  needs the AWS session). Its reply goes through normal delivery: sent for a live contact (pause, business hours and your
+  own activity in the chat still apply), a `[sombra]` draft in shadow. It never creates, changes, deletes or sends data
+  itself: each action with an effect comes back as a `PROPOSE:` block (after `HANDOFF`, before `IMPLEMENT`) with the keys
+  `what`, `why`, `steps`, `message` (required), `risk` and `files` (optional), a value continuing on the following lines.
+  Each valid one is saved in `bridge/state/store.json` (it survives a restart) and posted to the self-chat as
+  `PROPUESTA <n>`; a malformed one is reported and dropped. `PROPOSE` is ignored outside work runs. Decide with
+  `/propuesta si <n>` / `/propuesta no <n>`. Other handoffs (`feature-request`, `approval`, ...) behave as before.
 
 ### Telegram
 

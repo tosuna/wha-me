@@ -170,3 +170,11 @@ test('an events table from before the subagent columns is migrated in place (add
     check.close();
   }
 });
+
+test('a work run\'s proposal is stored as a proposal event', () => {
+  const { log, read } = setup();
+  const r = log.start({ kind: 'work', mode: 'real', contact, jid: contact.jid });
+  r.event({ kind: 'proposal', status: 'pending', text: 'propuesta 1: cerrar el registro 12' });
+  r.finish({ outcome: 'work' });
+  assert.deepEqual(read('SELECT kind, status, text FROM events').map((e) => ({ ...e })), [{ kind: 'proposal', status: 'pending', text: 'propuesta 1: cerrar el registro 12' }]);
+});

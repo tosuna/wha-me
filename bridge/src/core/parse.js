@@ -95,21 +95,57 @@ function approveOf(all, idPattern) {
   return { rest, approve: { folios } };
 }
 
+const PROPOSE_KEYS = ['what', 'why', 'steps', 'risk', 'message', 'files'];
+const PROPOSE_REQUIRED = ['what', 'why', 'steps', 'message'];
+const PROPOSE_KEY = new RegExp(`^\\s*(${PROPOSE_KEYS.join('|')}):(.*)$`);
+
+// One PROPOSE block (its lines after "PROPOSE:"): `key: value` lines, a value continuing on the following lines until the
+// next known key. -> { proposal } or { error } (the block is dropped and reported, never executed).
+function parsePropose(head, ls) {
+  const raw = [head, ...ls].join('\n').trim();
+  const bad = (error) => ({ error, raw });
+  if (inline(head)) return bad('"PROPOSE:" must start a block');
+  const p = {};
+  let key = null;
+  for (const l of ls) {
+    const m = PROPOSE_KEY.exec(l);
+    if (m) {
+      if (Object.hasOwn(p, m[1])) return bad(`repeated "${m[1]}"`);
+      key = m[1];
+      p[key] = [m[2]];
+    } else if (key) p[key].push(l);
+    else if (l.trim()) return bad('text before the first key');
+  }
+  for (const k of Object.keys(p)) p[k] = p[k].join('\n').trim();
+  const missing = PROPOSE_REQUIRED.filter((k) => !p[k]);
+  if (missing.length) return bad(`missing ${missing.join(', ')}`);
+  if (!p.risk) delete p.risk;
+  if (!p.files) delete p.files;
+  return { proposal: p };
+}
+
 // idPattern: the ActionAdapter's id pattern (config actions.idPattern); absent: every APPROVE line is malformed.
-export function parseAgentOutput(text, { idPattern = null } = {}) {
+// propose: a work run (investigations.js): its PROPOSE blocks (between HANDOFF and IMPLEMENT) -> { proposals, badProposals }.
+// Anywhere else they are cut out of the handoff and only counted (ignoredProposals), so the bridge can log them.
+export function parseAgentOutput(text, { idPattern = null, propose = false } = {}) {
   const { rest: ls, approve } = approveOf(lines(text), idPattern);
   const r = requireLabel(ls, 'REPLY', 0);
   if (ls.slice(0, r).join('').trim()) fail('unexpected text before "REPLY:"');
   const h = requireLabel(ls, 'HANDOFF', r + 1);
+  if (ls.slice(r, h).some((l) => /^\s*PROPOSE:/.test(l))) fail('"PROPOSE:" must come after "HANDOFF:"');
   const i = requireLabel(ls, 'IMPLEMENT', h + 1);
-  const handoff = block(ls, h, i, 'HANDOFF');
+  const starts = ls.map((l, k) => (k > h && k < i && /^\s*PROPOSE:/.test(l) ? k : -1)).filter((k) => k !== -1);
+  const handoff = block(ls, h, starts[0] ?? i, 'HANDOFF');
   const implement = block(ls, i, -1, 'IMPLEMENT');
-  return {
+  const out = {
     bubbles: bubbles(section(ls, r, h)),
     handoff: handoff && parseHandoff(handoff),
     implement: implement && parseImplement(implement),
     approve,
   };
+  if (!propose) return starts.length ? { ...out, ignoredProposals: starts.length } : out;
+  const parsed = starts.map((s, k) => parsePropose(ls[s], ls.slice(s + 1, starts[k + 1] ?? i)));
+  return { ...out, proposals: parsed.filter((p) => p.proposal).map((p) => p.proposal), badProposals: parsed.filter((p) => p.error) };
 }
 
 export function parseJobOutput(text) {

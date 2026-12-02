@@ -71,7 +71,7 @@ function fakeCore(over = {}) {
   };
 }
 
-function setup({ core = {}, state = {}, reply, job, trace = [], jobSim, snaps = [], dir = mkdtempSync(join(tmpdir(), 'wa-bridge-')), topics, topicLines, archiveRun, memoryChats = [], links = [], tracer, notify, runLog, actions, feedback, learner, contacts: cs = contacts, groups = {}, portalLink, requests, stageLock, seenChats = createSeenChats({ file: join(dir, 'seen-chats.json') }), investigation, hasInfra, preflight = async () => ({}) } = {}) {
+function setup({ core = {}, state = {}, reply, job, trace = [], jobSim, snaps = [], dir = mkdtempSync(join(tmpdir(), 'wa-bridge-')), topics, topicLines, archiveRun, memoryChats = [], links = [], tracer, notify, runLog, actions, feedback, learner, contacts: cs = contacts, groups = {}, portalLink, requests, stageLock, seenChats = createSeenChats({ file: join(dir, 'seen-chats.json') }), investigation, work, hasInfra, preflight = async () => ({}) } = {}) {
   const log = [];
   const logs = [];
   const alerts = [];
@@ -99,7 +99,7 @@ function setup({ core = {}, state = {}, reply, job, trace = [], jobSim, snaps = 
     sendSticker: async (jid, buffer) => { log.push(['sticker', jid, buffer]); return `B${++sent}`; },
     fetchGroups: async () => { if (groups instanceof Error) throw groups; return groups; },
   };
-  const calls = { reply: [], job: [], jobSim: [], recall: [], archive: [], investigation: [] };
+  const calls = { reply: [], job: [], jobSim: [], recall: [], archive: [], investigation: [], work: [] };
   const realTopics = topics ?? createTopics({ profile: PROFILE, file: ':memory:', now: () => t });
   topics = { ...realTopics, recall: (q) => { calls.recall.push(q); return topicLines ?? realTopics.recall(q); } };
   const agent = {
@@ -116,6 +116,11 @@ function setup({ core = {}, state = {}, reply, job, trace = [], jobSim, snaps = 
       calls.investigation.push(arg);
       const r = await (typeof investigation === 'function' ? investigation(arg) : investigation);
       return { result: typeof r === 'string' ? r : JSON.stringify(r ?? { bubbles: ['borrador'], handoff: null, implement: null }), costUsd: 0.5, calls: [] };
+    },
+    runWork: async (arg) => {
+      calls.work.push(arg);
+      const r = await (typeof work === 'function' ? work(arg) : work);
+      return { result: JSON.stringify(r ?? { bubbles: ['listo'], handoff: null, implement: null, proposals: [], badProposals: [] }), costUsd: 0.5, calls: [] };
     },
   };
   const c = fakeCore(core);
@@ -2507,4 +2512,135 @@ test('/investigar: unknown number, a draft retried, bad arguments', async () => 
   await self(s, '/investigar quizas');
   assert.match(s.toSelf().at(-1), /\/investigar si <n>/);
   assert.equal(s.calls.investigation.length, 1);
+});
+
+// --- work runs: an `autonomous` contact's action/follow-up/unknown/bug/outage handoff launches a read-only run that answers
+// the contact itself; every action with an effect comes back as a proposal the owner approves with /propuesta ---
+
+const AUTO_CONTACTS = contacts.map((c) => (c.jid === BEA ? { ...c, autonomous: true } : c));
+const actionHandoff = { type: 'action', blocking: false, fields: { summary: 'cerrar el registro 12' }, raw: '' };
+const ACTION_REPLY = { bubbles: ['va, lo reviso'], handoff: actionHandoff, implement: null };
+const PROP = { what: 'cerrar el registro 12 en la tabla ordenes', why: 'lo pidió el contacto', steps: '1. UPDATE ordenes SET estado = 2 WHERE id = 12;\n2. verificar', risk: 'bajo; se revierte con estado = 1', message: 'listo, ya quedó cerrado' };
+const WORK_OUT = { bubbles: ['ya revisé: el registro 12 sigue abierto', 'te preparo el cierre'], handoff: null, implement: null, approve: null, proposals: [PROP], badProposals: [] };
+const working = (over = {}) => setup({ contacts: AUTO_CONTACTS, reply: ACTION_REPLY, work: WORK_OUT, ...over });
+const PROPUESTA_1 = (tag = '') => [
+  `${tag}PROPUESTA 1 · Bea`,
+  'Qué: cerrar el registro 12 en la tabla ordenes',
+  'Por qué: lo pidió el contacto',
+  'Pasos: 1. UPDATE ordenes SET estado = 2 WHERE id = 12;\n2. verificar',
+  'Riesgo: bajo; se revierte con estado = 1',
+  'Mensaje al contacto: listo, ya quedó cerrado',
+  '',
+  'Responde /propuesta si 1 para aprobarla o /propuesta no 1 para descartarla.',
+].join('\n');
+
+for (const [why, over, n] of [
+  ['autonomous + action', {}, 1],
+  ['follow-up', { reply: { ...ACTION_REPLY, handoff: { ...actionHandoff, type: 'follow-up' } } }, 1],
+  ['bug (no infra needed)', { reply: { ...ACTION_REPLY, handoff: { ...actionHandoff, type: 'bug' } } }, 1],
+  ['feature-request', { reply: { ...ACTION_REPLY, handoff: { ...actionHandoff, type: 'feature-request' } } }, 0],
+  ['no handoff', { reply: { bubbles: ['va'], handoff: null, implement: null } }, 0],
+  ['contact without autonomous', { contacts }, 0],
+]) {
+  test(`work trigger: ${why} -> ${n ? 'launched' : 'none'}`, async () => {
+    const s = working(over);
+    await triggered(s);
+    assert.equal(s.calls.work.length, n);
+    assert.equal(s.calls.investigation.length, 0);
+  });
+}
+
+test('work run: an autonomous + investigate contact with infra gets a work run, not an investigation', async () => {
+  const s = working({ contacts: AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, investigate: true } : c)), hasInfra: () => true, reply: { ...ACTION_REPLY, handoff: bugHandoff } });
+  await triggered(s);
+  assert.equal(s.calls.work.length, 1);
+  assert.equal(s.calls.investigation.length, 0);
+});
+
+test('work run: shadow -> its REPLY is a [sombra] draft, nothing reaches the contact; the proposal is posted', async () => {
+  const s = working();
+  await triggered(s);
+  const [arg] = s.calls.work;
+  assert.deepEqual(arg.handoff, actionHandoff);
+  assert.deepEqual(arg.transcript.map((e) => e.text), ['no carga']);
+  assert.equal(s.toSelf()[1], 'TRABAJANDO 1 · Bea (cerrar el registro 12). Lo ves en vivo con: tail -f ~/Library/Logs/wha-me.log | grep "trabajo Bea"');
+  assert.equal(s.toSelf()[2], '[sombra · WA] → Bea:\n\nya revisé: el registro 12 sigue abierto\n\nte preparo el cierre');
+  assert.equal(s.toSelf()[3], PROPUESTA_1('[sombra] '));
+  assert.deepEqual(s.toContact(BEA), []);
+});
+
+test('work run: a live contact gets its REPLY sent; the handoff is stored; a PROPOSE becomes a persisted pending proposal', async () => {
+  const s = working({ contacts: AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c)), work: { ...WORK_OUT, handoff: { type: 'follow-up', blocking: true, fields: { summary: 'confirmar fecha' } } } });
+  await triggered(s);
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso', 'ya revisé: el registro 12 sigue abierto', 'te preparo el cierre']);
+  assert.equal(s.toSelf().at(-1), PROPUESTA_1());
+  assert.ok(s.toSelf().some((m) => m.startsWith('HANDOFF · WA · Bea\ntype: follow-up')));
+  assert.ok(s.store.getHandoffs(BEA).some((h) => h.type === 'follow-up' && h.blocking));
+  assert.ok(s.alerts.some((a) => /confirmar fecha/.test(a.message)));
+  assert.ok(s.alerts.some((a) => a.message === 'propuesta 1 · Bea: cerrar el registro 12 en la tabla ordenes'));
+  const [p] = s.store.getProposals();
+  assert.deepEqual({ ...p, createdAt: typeof p.createdAt }, { id: 1, jid: BEA, contact: 'Bea', ...PROP, status: 'pending', createdAt: 'number', shadow: false });
+});
+
+test('work run: malformed proposals are reported, never stored; an APPROVE or IMPLEMENT is never acted on', async () => {
+  const s = working({ work: { ...WORK_OUT, proposals: [], badProposals: [{ error: 'missing message', raw: 'PROPOSE:\nwhat: x' }], approve: { folios: ['X-1'] }, implement: { summary: 's', spec: 'x' } } });
+  await triggered(s);
+  assert.deepEqual(s.store.getProposals(), []);
+  assert.ok(s.toSelf().includes('PROPUESTA inválida · Bea: missing message; se descartó, no se ejecuta.\nPROPOSE:\nwhat: x'));
+  assert.equal(s.calls.job.length, 0);
+  assert.ok(s.logs.some((l) => /Bea.*trabajo 1.*APPROVE.*IMPLEMENT/.test(l)), s.logs.join('\n'));
+});
+
+test('work run: a second trigger while it runs is skipped with a log line', async () => {
+  const s = working({ work: () => new Promise(() => {}) });
+  await triggered(s);
+  await triggered(s, 'sigue');
+  assert.equal(s.calls.reply.length, 2);
+  assert.equal(s.calls.work.length, 1);
+  assert.ok(s.logs.some((l) => /Bea.*trabajo 1 en curso/.test(l)));
+});
+
+test('work run: tenant with infra -> AWS preflight; expired -> waits like an investigation', async () => {
+  const s = working({ hasInfra: () => true, preflight: async () => { throw new Error('Token has expired'); } });
+  await triggered(s);
+  assert.equal(s.calls.work.length, 0);
+  assert.match(s.toSelf().at(-1), /^TRABAJO en espera · Bea: la sesión de AWS se venció/);
+});
+
+test('PROPOSE in a normal reply run is ignored with a log line', async () => {
+  const s = working({ contacts, reply: { bubbles: ['va'], handoff: null, implement: null, ignoredProposals: 1 } });
+  await triggered(s);
+  assert.deepEqual(s.store.getProposals(), []);
+  assert.ok(s.logs.some((l) => /Bea.*PROPOSE ignorado/.test(l)));
+});
+
+test('/propuesta: list, approve (execution not wired yet), reject, wrong state, unknown n, bad args', async () => {
+  const s = working({ work: { ...WORK_OUT, proposals: [PROP, { ...PROP, what: 'otra cosa' }] } });
+  await triggered(s);
+  await self(s, '/propuesta');
+  assert.equal(s.toSelf().at(-1), 'propuestas pendientes:\n1 · Bea · cerrar el registro 12 en la tabla ordenes\n2 · Bea · otra cosa');
+  await self(s, '/propuesta si 1');
+  assert.equal(s.toSelf().at(-1), 'propuesta 1 aprobada; la ejecución todavía no está conectada');
+  assert.equal(s.store.getProposals()[0].status, 'approved');
+  await self(s, '/propuesta no 2');
+  assert.equal(s.toSelf().at(-1), 'listo, descarté la propuesta 2 (Bea)');
+  assert.equal(s.store.getProposals()[1].status, 'rejected');
+  await self(s, '/propuesta no 1');
+  assert.equal(s.toSelf().at(-1), 'la propuesta 1 ya está aprobada');
+  await self(s, '/propuesta si 9');
+  assert.equal(s.toSelf().at(-1), 'no hay propuesta 9; manda /propuesta para ver las pendientes');
+  await self(s, '/propuesta quizas');
+  assert.match(s.toSelf().at(-1), /^uso: \/propuesta/);
+  await self(s, '/propuesta');
+  assert.equal(s.toSelf().at(-1), 'no hay propuestas pendientes');
+  assert.deepEqual(s.toContact(BEA), []);
+});
+
+test('a proposal survives a restart: a new store and bridge still list and approve it', async () => {
+  const s = working();
+  await triggered(s);
+  const again = setup({ dir: s.dir, contacts: AUTO_CONTACTS });
+  assert.equal(again.store.getProposals()[0].status, 'pending');
+  await self(again, '/propuesta si 1');
+  assert.equal(again.toSelf().at(-1), 'propuesta 1 aprobada; la ejecución todavía no está conectada');
 });

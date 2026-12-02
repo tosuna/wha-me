@@ -76,3 +76,17 @@ test('full history: every transcript entry and handoff is appended to history/<j
   assert.equal(historyJid(name), jid);
   for (const j of ['bea@lid', '52100:12@s.whatsapp.net', 'a/../b']) assert.equal(historyJid(historyFile(dir, j).split('/').pop()), j);
 });
+
+test('proposals: incrementing ids, status changes, persisted across instances', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wa-store-'));
+  const a = createStore(dir, { initialState });
+  assert.deepEqual(a.getProposals(), []);
+  const p1 = a.addProposal({ jid: 'c', contact: 'Bea', what: 'x', status: 'pending' });
+  const p2 = a.addProposal({ jid: 'c', contact: 'Bea', what: 'y', status: 'pending' });
+  assert.deepEqual([p1.id, p2.id], [1, 2]);
+  assert.equal(a.setProposalStatus(1, 'approved').status, 'approved');
+  assert.equal(a.setProposalStatus(9, 'approved'), null);
+  const b = createStore(dir, { initialState });
+  assert.deepEqual(b.getProposals().map((p) => [p.id, p.what, p.status]), [[1, 'x', 'approved'], [2, 'y', 'pending']]);
+  assert.equal(b.addProposal({ what: 'z' }).id, 3);
+});
