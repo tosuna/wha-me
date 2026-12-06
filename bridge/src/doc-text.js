@@ -12,12 +12,16 @@ import ExcelJS from 'exceljs';
 
 // The workbook is untrusted (a zip bomb, or just a huge one): it is parsed in a child process with a heap cap and a timeout,
 // after a check of the sizes its zip declares. Real 5-sheet, 4.5k-row report: 3.3 MB unzipped, ~185 MB RSS, 0.5 s, 2.5 MB sidecar.
-// ponytail: guessed caps, ~15x that report; raise them if legit workbooks get skipped.
+// Real 110k-row roster: 49.8 MB unzipped (just under the cap), ~1.5 GB RSS, 6 s; 512 MB of heap ran out of memory.
+// ponytail: guessed caps; raise them if legit workbooks get skipped.
 const MAX_UNZIPPED_BYTES = 50 * 1024 * 1024;
-const CHILD_HEAP_MB = 512;
+const CHILD_HEAP_MB = 2048;
 const CHILD_TIMEOUT_MS = 60 * 1000;
 const MAX_SIDECAR_BYTES = 20 * 1024 * 1024;
 const SELF = fileURLToPath(import.meta.url);
+// ponytail: one conversion at a time, process-wide, so concurrent documents never stack their heap caps; a queue per
+// size class if a big workbook ever delays small ones too much.
+let converting = Promise.resolve();
 
 // Total uncompressed size the zip's central directory declares (Infinity: not a readable zip, or zip64). The child's heap
 // cap and timeout still cover a zip that lies about it.
@@ -178,7 +182,8 @@ async function writeSidecar(path, maxBytes) {
 // <path>.rows.jsonl for an .xlsx without one: returns its path, null for other files or a workbook over the unzipped cap
 // (logged). Converted in a child process (heap cap, killed on timeout); a failure rejects and leaves no sidecar or temp file.
 export async function ensureSidecar(path, {
-  maxUnzippedBytes = MAX_UNZIPPED_BYTES, timeoutMs = CHILD_TIMEOUT_MS, maxSidecarBytes = MAX_SIDECAR_BYTES, log = console.error,
+  maxUnzippedBytes = MAX_UNZIPPED_BYTES, timeoutMs = CHILD_TIMEOUT_MS, maxSidecarBytes = MAX_SIDECAR_BYTES, heapMb = CHILD_HEAP_MB,
+  exec = promisify(execFile), log = console.error,
 } = {}) {
   if (!/\.xlsx$/i.test(path)) return null;
   const side = `${path}.rows.jsonl`;
@@ -188,13 +193,18 @@ export async function ensureSidecar(path, {
     log(`doc-text: skipped ${path}: ${unzipped} bytes uncompressed (cap ${maxUnzippedBytes})`);
     return null;
   }
+  const run = converting.then(() => exec(process.execPath, [`--max-old-space-size=${heapMb}`, SELF, '--one', path, String(maxSidecarBytes)], {
+    timeout: timeoutMs, killSignal: 'SIGKILL',
+  }));
+  converting = run.catch(() => {});
   try {
-    await promisify(execFile)(process.execPath, [`--max-old-space-size=${CHILD_HEAP_MB}`, SELF, '--one', path, String(maxSidecarBytes)], {
-      timeout: timeoutMs, killSignal: 'SIGKILL',
-    });
+    await run;
   } catch (e) {
     await rm(`${side}.tmp`, { force: true });
-    throw new Error(e.killed ? `conversion killed after ${timeoutMs} ms` : `conversion failed: ${String(e.stderr || e.message).trim().split('\n').at(-1)}`);
+    const stderr = String(e.stderr || e.message);
+    if (e.killed) throw new Error(`conversion killed after ${timeoutMs} ms`);
+    if (/heap out of memory/.test(stderr)) throw new Error(`conversion ran out of memory (heap cap ${heapMb} MB)`);
+    throw new Error(`conversion failed: ${stderr.trim().split('\n').at(-1)}`);
   }
   return side;
 }

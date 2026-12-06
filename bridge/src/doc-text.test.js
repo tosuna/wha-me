@@ -118,6 +118,29 @@ test('ensureSidecar converts in a child process: a timeout kills it and leaves n
   assert.ok(!existsSync(`${path}.rows.jsonl.tmp`));
 });
 
+test('ensureSidecar names an out-of-memory child instead of quoting the last line of its native stack', async () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'doc-text-')), 'big.xlsx');
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Data');
+  for (let i = 0; i < 20000; i++) ws.addRow([`name ${i}`, i, `row ${i} `.repeat(4)]);
+  await wb.xlsx.writeFile(path);
+  await assert.rejects(ensureSidecar(path, { heapMb: 16 }), /out of memory \(heap cap 16 MB\)/);
+  assert.ok(!existsSync(`${path}.rows.jsonl`));
+});
+
+test('ensureSidecar runs one conversion at a time, so concurrent documents never stack their heap caps', async () => {
+  let active = 0;
+  let peak = 0;
+  const exec = async () => {
+    peak = Math.max(peak, ++active);
+    await new Promise((r) => setTimeout(r, 20));
+    active--;
+  };
+  const paths = await Promise.all([fixture(), fixture(), fixture()]);
+  await Promise.all(paths.map(({ path }) => ensureSidecar(path, { exec })));
+  assert.equal(peak, 1);
+});
+
 test('ensureSidecar caps the sidecar size: rows past the cap are dropped and a last line says so, with the counts', async () => {
   const { path } = await fixture();
   const side = await ensureSidecar(path, { maxSidecarBytes: 400 });
