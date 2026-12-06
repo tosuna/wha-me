@@ -128,6 +128,19 @@ test('ensureSidecar names an out-of-memory child instead of quoting the last lin
   assert.ok(!existsSync(`${path}.rows.jsonl`));
 });
 
+test('ensureSidecar runs one conversion at a time, so concurrent documents never stack their heap caps', async () => {
+  let active = 0;
+  let peak = 0;
+  const exec = async () => {
+    peak = Math.max(peak, ++active);
+    await new Promise((r) => setTimeout(r, 20));
+    active--;
+  };
+  const paths = await Promise.all([fixture(), fixture(), fixture()]);
+  await Promise.all(paths.map(({ path }) => ensureSidecar(path, { exec })));
+  assert.equal(peak, 1);
+});
+
 test('ensureSidecar caps the sidecar size: rows past the cap are dropped and a last line says so, with the counts', async () => {
   const { path } = await fixture();
   const side = await ensureSidecar(path, { maxSidecarBytes: 400 });

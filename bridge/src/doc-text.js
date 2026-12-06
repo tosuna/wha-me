@@ -19,6 +19,9 @@ const CHILD_HEAP_MB = 2048;
 const CHILD_TIMEOUT_MS = 60 * 1000;
 const MAX_SIDECAR_BYTES = 20 * 1024 * 1024;
 const SELF = fileURLToPath(import.meta.url);
+// ponytail: one conversion at a time, process-wide, so concurrent documents never stack their heap caps; a queue per
+// size class if a big workbook ever delays small ones too much.
+let converting = Promise.resolve();
 
 // Total uncompressed size the zip's central directory declares (Infinity: not a readable zip, or zip64). The child's heap
 // cap and timeout still cover a zip that lies about it.
@@ -180,7 +183,7 @@ async function writeSidecar(path, maxBytes) {
 // (logged). Converted in a child process (heap cap, killed on timeout); a failure rejects and leaves no sidecar or temp file.
 export async function ensureSidecar(path, {
   maxUnzippedBytes = MAX_UNZIPPED_BYTES, timeoutMs = CHILD_TIMEOUT_MS, maxSidecarBytes = MAX_SIDECAR_BYTES, heapMb = CHILD_HEAP_MB,
-  log = console.error,
+  exec = promisify(execFile), log = console.error,
 } = {}) {
   if (!/\.xlsx$/i.test(path)) return null;
   const side = `${path}.rows.jsonl`;
@@ -190,10 +193,12 @@ export async function ensureSidecar(path, {
     log(`doc-text: skipped ${path}: ${unzipped} bytes uncompressed (cap ${maxUnzippedBytes})`);
     return null;
   }
+  const run = converting.then(() => exec(process.execPath, [`--max-old-space-size=${heapMb}`, SELF, '--one', path, String(maxSidecarBytes)], {
+    timeout: timeoutMs, killSignal: 'SIGKILL',
+  }));
+  converting = run.catch(() => {});
   try {
-    await promisify(execFile)(process.execPath, [`--max-old-space-size=${heapMb}`, SELF, '--one', path, String(maxSidecarBytes)], {
-      timeout: timeoutMs, killSignal: 'SIGKILL',
-    });
+    await run;
   } catch (e) {
     await rm(`${side}.tmp`, { force: true });
     const stderr = String(e.stderr || e.message);
