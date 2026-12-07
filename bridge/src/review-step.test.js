@@ -136,6 +136,13 @@ test('review: gate failures new vs the baseline are findings; pre-existing ones 
   assert.deepEqual(await pre.run(), { costUsd: 1 });
 });
 
+test('review: a reviewer run that puts the request over budget stops the step before the next block\'s reviewer', async () => {
+  const s = setup();
+  s.requests.addCost(s.id, 29.8); // budget 30; the first reviewer's $0.50 crosses it
+  await assert.rejects(s.run(), (e) => /presupuesto excedido/.test(e.message) && e.costUsd === 0.5);
+  assert.equal(s.calls.runStep.length, 1);
+});
+
 test('parseVerdict: last json block; anything unparsable -> changes with a finding saying so', () => {
   assert.deepEqual(parseVerdict(verdict('ok', ['nit'])), { verdict: 'ok', findings: ['nit'] });
   assert.deepEqual(parseVerdict(`${verdict('ok')}${verdict('changes', ['x'])}`), { verdict: 'changes', findings: ['x'] });

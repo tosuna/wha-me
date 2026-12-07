@@ -94,6 +94,9 @@ export function createReviewStep({
     let costUsd = 0;
     try {
       for (const b of blocks) {
+        // Runs have no CLI budget cap: stop before another reviewer once this step's runs put the request over budget.
+        const spent = request.costUsd + costUsd;
+        if (spent > request.budgetUsd) throw new Error(`presupuesto excedido en la revisión ($${spent.toFixed(2)} de $${request.budgetUsd.toFixed(2)})`);
         // ponytail: blocks reviewed one after another, each with the whole timeout.
         const t = await runStep({
           prompt: reviewPrompt(request, evidence, b, dir, profile), args: REVIEW_ARGS, settings,

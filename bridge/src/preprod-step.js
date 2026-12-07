@@ -169,6 +169,9 @@ export function createPreprodStep({
     requests.patch(request.id, { blocks }); // footprints, for other requests' clash checks
     const clash = await clashCheck({ request, blocks, timeoutMs, signal, onEvent });
     if (!clash.ok) return { hold: clash.hold, clash: true };
+    // The tech lead run's cost is already on the request (clash.js): never push once it put the request over budget.
+    const now = requests.get(request.id);
+    if (now.costUsd > now.budgetUsd) throw new Error(`presupuesto excedido en el chequeo de choques ($${now.costUsd.toFixed(2)} de $${now.budgetUsd.toFixed(2)})`);
 
     const urls = [];
     for (const { b, tip, migs, stat } of ready) {

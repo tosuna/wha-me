@@ -63,7 +63,7 @@ test('preprod step: pushes to the example repo and deploys stage through its Dep
   }
   const events = [];
   const block = { key: 'ui', project: 'web', branch: 'pet/7-ui', base: 'main', worktree: '/home/alex/work/web-worktrees/pet-7-ui' };
-  const requests = { detail: () => ({ plan: { blocks: [], migrations: [] }, blocks: [block] }), event: (id, e) => events.push(e.text), patch: () => {} };
+  const requests = { detail: () => ({ plan: { blocks: [], migrations: [] }, blocks: [block] }), event: (id, e) => events.push(e.text), patch: () => {}, get: () => ({ costUsd: 0, budgetUsd: 30 }) };
   const execFile = async (cmd, args) => ({ stdout: args.includes('rev-parse') ? `${SHA}\n` : '' });
   const r = await createPreprodStep({ profile, workspace, pipeline, requests, ops, token: () => 't', execFile, leaks: () => false, projectsYaml: () => YAML })({ request: { id: 7, summary: 's' } });
   assert.equal(r.result, 'https://gh/pr/1');
@@ -77,7 +77,7 @@ test('preprod step: any DeployTarget plugs in (port, not a branch on its kind)',
   const custom = { ...pipeline, repos: { web: { ...pipeline.repos.web, deploy: spy } } };
   const events = [];
   const block = { key: 'ui', project: 'web', branch: 'pet/7-ui', base: 'main', worktree: '/wt/ui' };
-  const requests = { detail: () => ({ plan: { blocks: [], migrations: [] }, blocks: [block] }), event: (id, e) => events.push(e.text), patch: () => {} };
+  const requests = { detail: () => ({ plan: { blocks: [], migrations: [] }, blocks: [block] }), event: (id, e) => events.push(e.text), patch: () => {}, get: () => ({ costUsd: 0, budgetUsd: 30 }) };
   const ops = { push: async () => {}, ensurePr: async () => ({ url: 'u' }), watchRun: async () => { throw new Error('not this target'); } };
   const execFile = async (cmd, args) => ({ stdout: args.includes('rev-parse') ? 'b'.repeat(40) : '' });
   await createPreprodStep({ profile, workspace, pipeline: custom, requests, ops, token: () => 't', execFile, leaks: () => false, projectsYaml: () => YAML })({ request: { id: 7, summary: 's' } });
@@ -90,7 +90,7 @@ test('preprod step: migrations none() -> a migration file in the diff is listed 
   const bodies = [];
   const ops = { push: async () => {}, ensurePr: async (a) => { bodies.push(a.body); return { url: 'u' }; }, watchRun: async () => ({ conclusion: 'success', html_url: 'r' }) };
   const block = { key: 'ui', project: 'web', branch: 'pet/7-ui', base: 'main', worktree: '/wt/ui' };
-  const requests = { detail: () => ({ plan: { blocks: [], migrations: [] }, blocks: [block] }), event: () => {}, patch: () => {} };
+  const requests = { detail: () => ({ plan: { blocks: [], migrations: [] }, blocks: [block] }), event: () => {}, patch: () => {}, get: () => ({ costUsd: 0, budgetUsd: 30 }) };
   const execFile = async (cmd, args) => ({
     stdout: args.includes('rev-parse') ? `${SHA}\n` : args.includes('--name-only') ? 'db/migrations/001.sql\n' : args.includes('show') ? 'CREATE TABLE t (id INT);' : '',
   });

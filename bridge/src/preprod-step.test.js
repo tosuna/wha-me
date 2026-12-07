@@ -30,7 +30,7 @@ const YAML = 'projects:\n  - id: acme-api\n    path: acme-api\n    package_manag
 const TARGETS = [{ author: 'demo', database: 'app' }, { author: 'demo2', database: 'shop' }];
 function setup(t, {
   files = { 'src/presets.js': 'export const presets = [];\n' }, project = 'acme-api', token = TOKEN, conclusion = 'success',
-  migrations = [{ project, summary: 'tabla presets', file: MIG, targets: TARGETS }], apply, clash, before, gate,
+  migrations = [{ project, summary: 'tabla presets', file: MIG, targets: TARGETS }], apply, clash, clashCost, before, gate,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'wa-preprod-'));
   const work = join(dir, 'work');
@@ -73,7 +73,8 @@ function setup(t, {
     },
   };
   const clashes = [];
-  const clashCheck = async (a) => { clashes.push(a); order.push('clash'); return clash ?? { ok: true }; };
+  // clashCost: the tech lead run's cost, recorded on the request like clash.js does.
+  const clashCheck = async (a) => { clashes.push(a); order.push('clash'); if (clashCost) requests.addCost(a.request.id, clashCost); return clash ?? { ok: true }; };
   const ops = {
     push: async (a) => { lockLog.push([a.ref, held]); order.push(`push ${a.ref}`); return real.push(a); },
     ensurePr: async (a) => {
@@ -195,6 +196,13 @@ test('clash: held before anything is pushed or applied (no attempt spent: a hold
   const stage = remote(s, 'stage');
   assert.deepEqual(await s.run(), { hold: 'choque con #3: tabla presets', clash: true });
   assert.deepEqual([s.applied, s.watched, s.prs, remote(s, s.branch), remote(s, 'stage'), s.said], [[], [], [], null, stage, []]);
+});
+
+test('clash check that puts the request over budget: fails before anything is pushed, applied or deployed', async (t) => {
+  const s = setup(t, { files: { [MIG]: SQL }, clashCost: 31 }); // budget 30
+  const stage = remote(s, 'stage');
+  await assert.rejects(s.run(), (e) => /presupuesto excedido/.test(e.message) && e.costUsd === undefined);
+  assert.deepEqual([s.applied, s.watched, s.prs, s.deploys, remote(s, s.branch), remote(s, 'stage'), s.said], [[], [], [], [], null, stage, []]);
 });
 
 test('acme-web: merged into stage, then deployed by the bridge itself (no GitHub workflow watched), outside the stage lock', async (t) => {
