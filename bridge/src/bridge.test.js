@@ -2704,6 +2704,22 @@ test('restorePending: a held ack older than the max age, or without its time, is
   assert.ok(s.toSelf().includes('acuse pendiente descartado · Bea: llevaba más de 2 h guardado'), s.toSelf().join('\n---\n'));
 });
 
+test('restorePending: discarding a stale snapshot keeps a newer held ack', async () => {
+  const s = setup({ state: { shadow: false }, wa: {
+    sendText: async (jid, text) => {
+      if (jid === SELF && text.startsWith('acuse pendiente descartado · Bea:')) {
+        s.store.setHeld(DALIA, ['acuse nuevo'], s.now());
+      }
+      return 'B1';
+    },
+  } });
+  s.store.setHeld(BEA, ['acuse viejo'], s.now() - 3 * 3_600_000);
+  s.store.setHeld(DALIA, ['otro acuse viejo'], s.now() - 3 * 3_600_000);
+  await s.bridge.restorePending();
+  assert.equal(s.store.getHeld(BEA), undefined);
+  assert.deepEqual(s.store.getHeld(DALIA)?.bubbles, ['acuse nuevo']);
+});
+
 test('work run: an empty REPLY sends the held ack and tells the owner', async () => {
   const s = working({ contacts: LIVE_AUTO, work: { ...WORK_OUT, bubbles: [] } });
   await triggered(s);

@@ -466,7 +466,7 @@ export function createBridge({
       const contact = contactOf(jid);
       if (!contact || store.getPending()[jid] !== undefined) { store.clearHeld(jid); continue; }
       if (!held.at || now - held.at > HELD_MAX_AGE_MS) {
-        store.clearHeld(jid);
+        store.clearHeld(jid, held);
         await say(`acuse pendiente descartado · ${contact.name}: llevaba más de ${HELD_MAX_AGE_MS / 3_600_000} h guardado`);
         continue;
       }
