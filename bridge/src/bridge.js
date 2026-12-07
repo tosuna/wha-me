@@ -17,6 +17,8 @@ import { contactKey, opaqueKey } from './topics.js';
 const COMPOSING_REFRESH_MS = 8000;
 // A chat is archived into the topic memory once it has been quiet this long; with no cursor, catch-up starts this far back.
 export const ARCHIVE_QUIET_MS = 3 * 60 * 1000;
+// A held ack older than this at startup is stale (a long stop, a rollback and re-upgrade): dropped, never sent.
+const HELD_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 const CATCH_UP_MS = 30 * 24 * 60 * 60 * 1000;
 // Messages per archivist run: a long backlog (first catch-up) goes in several runs, each one moving the cursor.
 export const ARCHIVE_BATCH = 60;
@@ -458,10 +460,16 @@ export function createBridge({
       store.updateProposal(p.id, { status: 'unknown', finishedAt: now });
       await say(`EJECUCIÓN ${p.id} quedó en estado desconocido tras un reinicio; revisa a mano`);
     }
-    // A held ack outlived its work run (in memory, lost to the restart): nothing else will answer that batch.
-    for (const jid of Object.keys(store.getAllHeld())) {
+    // A held ack outlived its work run (in memory, lost to the restart): nothing else will answer that batch, unless its
+    // reply is still pending (it re-runs below and answers it). Stale (a long stop, a rollback; no time = older format): dropped.
+    for (const [jid, held] of Object.entries(store.getAllHeld())) {
       const contact = contactOf(jid);
-      if (!contact) { store.clearHeld(jid); continue; }
+      if (!contact || store.getPending()[jid] !== undefined) { store.clearHeld(jid); continue; }
+      if (!held.at || now - held.at > HELD_MAX_AGE_MS) {
+        store.clearHeld(jid, held);
+        await say(`acuse pendiente descartado · ${contact.name}: llevaba más de ${HELD_MAX_AGE_MS / 3_600_000} h guardado`);
+        continue;
+      }
       await say(`TRABAJO interrumpido por un reinicio · ${contact.name}: le mando el acuse pendiente`);
       try {
         await releaseHeld(jid, contact);
@@ -536,7 +544,7 @@ export function createBridge({
       return;
     }
     // A work run will answer this batch: the reply run's ack would be a second message repeating it. act() holds it instead.
-    const delegated = investigations.willWork({ jid, contact, handoff: out.handoff });
+    const { delegated, busy: activeRun } = investigations.planWork({ jid, contact, handoff: out.handoff });
     let outcome;
     try {
       outcome = await act(jid, contact, out, run, { label, teamSpoke: () => (spoke.get(jid) ?? 0) !== spoke0, delegated });
@@ -548,7 +556,7 @@ export function createBridge({
     // A held ack is not the agent staying silent: feedback.js would pair it as `missed`.
     if (!delegated) feedbackOf(jid).draft({ runId: run.id, jid, contact, out, outcome, transcript });
     // Another work run took the chat meanwhile (a reply run, an /investigar retry): it does not own this batch.
-    if (!investigations.maybeStart({ jid, contact, handoff: out.handoff, health: results, topics: recalled }) && delegated) await releaseHeld(jid, contact);
+    if (!investigations.maybeStart({ jid, contact, handoff: out.handoff, health: results, topics: recalled, busy: activeRun }) && delegated) await releaseHeld(jid, contact);
   }
 
   // What happens to a parsed reply; resolves its run-log outcome.
@@ -582,7 +590,7 @@ export function createBridge({
     }
 
     if (shadowFor(jid)) {
-      if (delegated && bubbles.length) store.setHeld(jid, bubbles);
+      if (delegated && bubbles.length) store.setHeld(jid, bubbles, clock.now().getTime());
       await say(fmtDraft('sombra', jid, { ...contact, name: label }, shown));
       if (handoffEvent(handoff, shown.bubbles)) remember(jid, fmtHandoffEvent(handoff, shown.bubbles, true));
       if (implement && contact.canTriggerImplementation) remember(jid, `implementación pendiente: ${implement.summary}`);
@@ -624,7 +632,7 @@ export function createBridge({
       }
     }
     if (delegated && bubbles.length) {
-      store.setHeld(jid, bubbles);
+      store.setHeld(jid, bubbles, clock.now().getTime());
       bubbles = [];
     }
     if (bubbles.length && !(await sendBubbles(jid, bubbles))) return 'blocked'; // secret guard: nothing sent
@@ -817,9 +825,9 @@ export function createBridge({
         await clock.sleep(Math.min(left, COMPOSING_REFRESH_MS));
       }
       if (first && canceled()) return false;
-      const ack = first ? store.getHeld(jid) : null;
+      const ack = first ? store.getHeld(jid) : null; // the contact got an answer: that held ack would repeat it
       const id = await (quoted ? wa.sendText(jid, text, { quoted }) : wa.sendText(jid, text));
-      if (ack && store.getHeld(jid) === ack) store.clearHeld(jid);
+      if (ack) store.clearHeld(jid, ack);
       first = false;
       quoted = null;
       store.addSentId(id);
@@ -861,9 +869,9 @@ export function createBridge({
     if (keys?.length) await wa.markRead(keys);
     for (const [entry, send] of sends) {
       store.setLastManualFromMeAt(jid, clock.now().getTime()); // set before sending: a run in flight is discarded
-      const ack = store.getHeld(jid);
+      const ack = store.getHeld(jid); // the owner answered: that held ack would repeat them
       const id = await send();
-      if (ack && store.getHeld(jid) === ack) store.clearHeld(jid);
+      if (ack) store.clearHeld(jid, ack);
       const at = clock.now().getTime();
       store.addSentId(id);
       append(jid, { author: OWNER, ...entry, at });

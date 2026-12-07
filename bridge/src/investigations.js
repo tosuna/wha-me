@@ -99,13 +99,18 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
   const runningIn = (jid) => [...open.values()].find((i) => i.jid === jid && i.state === 'running');
 
   return {
-    // Before acting on a reply run: true when maybeStart will launch a work run, whose REPLY then answers the contact.
-    willWork: ({ jid, contact, handoff }) => isWork(contact, handoff) && !runningIn(jid),
+    // Before acting on a reply run, decided once: delegated = maybeStart will launch a work run, whose REPLY answers the
+    // contact; busy = the run active for a work-trigger handoff, which keeps this batch off a work run even if it ends first.
+    planWork({ jid, contact, handoff }) {
+      const busy = (isWork(contact, handoff) && runningIn(jid)) || null;
+      return { delegated: isWork(contact, handoff) && !busy, busy };
+    },
     // After a reply run (bridge.js reply), shadow or live. Never awaits the investigation. -> true when one started.
-    maybeStart({ jid, contact, handoff, health, topics }) {
+    // busy: planWork's, so the decision made before the reply run acted stands.
+    maybeStart({ jid, contact, handoff, health, topics, busy }) {
       const work = isWork(contact, handoff);
       if (!work && (!contact.investigate || !TRIGGERS.has(handoff?.type) || !hasInfra(contact))) return false;
-      const running = runningIn(jid);
+      const running = busy ?? runningIn(jid);
       if (running) {
         log(`[${contact.name}] ${noun(running)} ${running.n} en curso: se ignora el nuevo ${handoff.type}`);
         return false;
