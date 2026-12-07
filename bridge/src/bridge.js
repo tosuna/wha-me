@@ -209,7 +209,7 @@ export function createBridge({
     send: (jid, bubbles) => sendBubbles(jid, bubbles), paused: () => !!store.getState().paused, hasInfra, transcriptOf: (jid) => store.getTranscript(jid), preflight, log, onWork: (i, out, run) => workDone(i, out, run),
     onWorkFailed: (i) => releaseHeld(i.jid, i.contact),
     askedOf: (jid) => asked.get(jid) ?? 0,
-    askedAt: (jid) => lastAskAt(contactOf(jid), store.getTranscript(jid)),
+    askedSeq: (jid) => lastAskSeq(contactOf(jid), store.getTranscript(jid)),
   });
   const contactOf = (jid) => core.lookupContact(contacts, jid);
   const memoryChatOf = (jid) => (contactOf(jid) ? null : core.lookupContact(memoryChats.list(), jid)); // contacts.json wins
@@ -237,11 +237,14 @@ export function createBridge({
   // Shadow is for watching the agent: no human-like delay and no business-hours wait (nothing reaches the contact).
   const replyDelay = (jid) => (shadowFor(jid) ? core.shadowDelayMs() : isPersona(contactOf(jid)) ? core.personaDelayMs() : core.replyDelayMs());
   const ownerActive = (jid) => core.isOwnerActive(store.getLastManualFromMeAt(jid), clock.now());
-  // When the newest message that schedules a reply came in (a group: a respondTo member's). -> ms, or 0. Compared with
-  // store.getAnswered(jid): newer = something the contact wrote that no delivered answer covered yet.
-  // ponytail: WhatsApp timestamps have 1 s granularity: a message in the same second as the one an answer covered reads as
-  // answered. Mark by message id if that ever bites.
-  const lastAskAt = (contact, transcript) => transcript.findLast(contact?.type === 'group' ? (e) => e.respondTo : (e) => e.author === 'CONTACTO')?.at ?? 0;
+  // The newest message that schedules a reply (a group: a respondTo member's), by arrival seq (store.js), never WhatsApp
+  // time: a late message can carry an older one. Compared with store.getAnswered(jid): newer = something the contact wrote
+  // that no delivered answer covered yet. -> seq; 0 when none; Infinity for an entry stored before the seq (unknown: never
+  // counts as answered, and marks nothing).
+  const lastAskSeq = (contact, transcript) => {
+    const e = transcript.findLast(contact?.type === 'group' ? (x) => x.respondTo : (x) => x.author === 'CONTACTO');
+    return e ? e.seq ?? Infinity : 0;
+  };
 
   // --- topic memory ---
   const archiveTimers = new Map(); // chat key -> quiet timer
@@ -504,7 +507,7 @@ export function createBridge({
     const contact = contactOf(jid);
     // Everything the contact wrote is answered already (a work run's REPLY; a replay after a restart): nothing to do. A
     // portal note (askContact) always runs.
-    if (!notes.has(jid) && lastAskAt(contact, store.getTranscript(jid)) <= store.getAnswered(jid)) {
+    if (!notes.has(jid) && lastAskSeq(contact, store.getTranscript(jid)) <= store.getAnswered(jid)) {
       log(`[${contact.name}] ya contestado: nada nuevo que responder`);
       return;
     }
@@ -526,7 +529,7 @@ export function createBridge({
     try {
       results = persona ? [] : await health(); // a persona run gets no health, topics or work data
       transcript = store.getTranscript(jid); // read after the health check, as before: it can take seconds
-      covers = lastAskAt(contact, transcript);
+      covers = lastAskSeq(contact, transcript);
       const asking = group ? (e) => e.respondTo : (e) => e.author === 'CONTACTO';
       const inbound = transcript.slice(transcript.findLastIndex((e) => !asking(e)) + 1).map((e) => e.text);
       if (group) label = `${contact.name} (grupo, responde a ${transcript.findLast(asking)?.author ?? '?'})`;
@@ -585,7 +588,7 @@ export function createBridge({
   // What happens to a parsed reply; resolves its run-log outcome.
   // label: the contact name, or for a group its name + who triggered; teamSpoke: someone outside respondTo wrote meanwhile.
   // delegated: a work run answers this batch; the final bubbles (after any APPROVE fallback) are held for it (releaseHeld).
-  // covers: the newest message the answer covers (lastAskAt), marked answered once it reaches the contact.
+  // covers: the newest message the answer covers (lastAskSeq), marked answered once it reaches the contact.
   async function act(jid, contact, out, run, { label = contact.name, teamSpoke = () => false, delegated = false, covers } = {}) {
     let { bubbles, handoff } = out;
     const shown = delegated ? { ...out, bubbles: [] } : out;
@@ -600,14 +603,7 @@ export function createBridge({
     // Persisted for the portal before any early return, shadow drafts included (never for /simular: the sim has no store).
     if (handoff) store.addHandoff(jid, { type: handoff.type, blocking: handoff.blocking, summary: handoff.fields?.summary ?? '', at: clock.now().getTime(), shadow: shadowFor(jid) });
     // Peticiones: shadow too (flagged), even if the draft is discarded below; never for /simular.
-    if (handoff?.type === 'feature-request') {
-      const shadow = shadowFor(jid);
-      const r = requests.fromHandoff(jid, contact, handoff, { shadow });
-      if (r) {
-        await say(`${shadow ? '[sombra] ' : ''}PETICIÓN #${r.id} · ${via(jid)} · ${contact.name}: ${r.summary}`);
-        remember(jid, `petición #${r.id} registrada: ${r.summary} (${r.status})`);
-      }
-    }
+    await registerRequest(jid, contact, handoff);
     if (handoff?.blocking) {
       const summary = handoff.fields?.summary || handoff.type;
       notify({ title: 'wha-me: necesitas intervenir', message: `${shadowFor(jid) ? '(sombra) ' : ''}${contact.name}: ${summary}`, key: `handoff:${jid}:${handoff.type}:${summary}` });
@@ -685,6 +681,8 @@ export function createBridge({
       store.addHandoff(jid, { type: handoff.type, blocking: handoff.blocking, summary: handoff.fields?.summary ?? '', at: clock.now().getTime(), shadow });
       if (handoff.blocking) notify({ title: 'wha-me: necesitas intervenir', message: `${shadow ? '(sombra) ' : ''}${contact.name}: ${summary}`, key: `handoff:${jid}:${handoff.type}:${summary}` });
     }
+    // The batch it answered skips its reply run (answered mark): its own feature request is registered here.
+    await registerRequest(jid, contact, handoff);
     // Persisted before anything is sent: a failed delivery must not lose them. Posted to the owner even then (finally);
     // the delivery error still propagates to the run's completion handler. A failed write only drops that proposal.
     const proposals = [];
@@ -980,6 +978,17 @@ export function createBridge({
     await say(`${head}\n${report}`);
     // The contact only ever hears about successes.
     if (ok) await deliver(job.jid, contact, bubbles);
+  }
+
+  // A feature-request handoff -> a petición (requests.js: an open one of the chat with the same ask absorbs it), its
+  // PETICIÓN self-chat line and an archivist event. Shadow too, flagged.
+  async function registerRequest(jid, contact, handoff) {
+    if (handoff?.type !== 'feature-request') return;
+    const shadow = shadowFor(jid);
+    const r = requests.fromHandoff(jid, contact, handoff, { shadow });
+    if (!r) return;
+    await say(`${shadow ? '[sombra] ' : ''}PETICIÓN #${r.id} · ${via(jid)} · ${contact.name}: ${r.summary}`);
+    remember(jid, `petición #${r.id} registrada: ${r.summary} (${r.status})`);
   }
 
   // The stored entry's identity lets a deferred release detect cancellation or replacement. -> deliver()'s status, or

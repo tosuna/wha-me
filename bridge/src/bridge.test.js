@@ -2771,7 +2771,6 @@ test('work run: a message that arrives during the relaunch gets its own reply ru
   await s.msg(BEA, 'mejor el 13');
   first(WORK_OUT);
   await settle();
-  await s.advance(10);
   await s.msg(BEA, 'o el 14');
   await s.advance(DELAY);
   await settle();
@@ -2857,6 +2856,86 @@ test('work run: a withheld REPLY clears only the ack it held; a newer one surviv
   first({ ...WORK_OUT, proposals: [] });
   await settle();
   assert.deepEqual(s.store.getHeld(BEA)?.bubbles, ['nuevo']);
+});
+
+// Between the stale verdict and the relaunch's read the run still carried the first try's mark: a message landing there
+// got its own answer, then the relaunch (which reads it) answered it again.
+test('work run: a reply run that fires while the relaunch is starting holds its ack; the relaunch reads its message and answers once', async () => {
+  let first;
+  let arm = false;
+  const W2 = { ...WORK_OUT, bubbles: ['ya con el 14'], proposals: [] };
+  const s = working({
+    contacts: LIVE_AUTO,
+    work: () => (first ? W2 : new Promise((r) => { first = r; })),
+    wa: { sendText: async (jid, text) => {
+      if (arm && jid === SELF && text.includes('lo relanzo')) { arm = false; await s.msg(BEA, 'o el 14'); await s.advance(DELAY); }
+      s.log.push(['send', jid, text]);
+      return `B${s.log.length}`;
+    } },
+  });
+  await triggered(s);
+  await s.msg(BEA, 'mejor el 13');
+  arm = true;
+  first(WORK_OUT);
+  await settle();
+  assert.ok(s.calls.work[1].transcript.some((e) => e.text === 'o el 14'));
+  assert.deepEqual(s.toContact(BEA), W2.bubbles);
+  assert.equal(s.store.getHeld(BEA), undefined);
+});
+
+// --- answered mark: by the bridge's arrival seq, never by WhatsApp time ---
+
+// A delayed message (an audio still being processed) lands after a newer one was answered, with an older timestamp.
+test('answered mark: a message delivered late, older than one already answered, still gets its reply', async () => {
+  const s = setup({ state: { shadow: false } });
+  await s.msg(BEA, 'segundo');
+  await s.advance(DELAY);
+  assert.deepEqual(s.toContact(BEA), ['hola']);
+  await s.msg(BEA, '[audio] primero', { timestamp: s.now() - 60_000 });
+  await s.advance(DELAY);
+  assert.equal(s.calls.reply.length, 2);
+  assert.deepEqual(s.toContact(BEA), ['hola', 'hola']);
+});
+
+// Stores written before the seq existed: their entries are unknown, never "answered" (nor a timestamp mark read as one).
+test('answered mark: transcript entries from before the arrival seq never suppress a reply', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wa-bridge-'));
+  const at = Date.parse('2026-10-05T14:00:00Z');
+  writeFileSync(join(dir, 'store.json'), JSON.stringify({
+    transcripts: { [BEA]: [{ author: 'CONTACTO', text: 'viejo', at }] }, lastManual: {}, sentIds: [], state: { paused: false, locked: false, shadow: false }, jobs: [],
+    pending: { [BEA]: at + 1000 }, answered: { [BEA]: at + 60_000 },
+  }));
+  const s = setup({ dir, state: { shadow: false } });
+  await s.bridge.restorePending();
+  await s.advance(DELAY);
+  assert.equal(s.calls.reply.length, 1);
+  assert.deepEqual(s.toContact(BEA), ['hola']);
+});
+
+// Peticiones come from act(); a batch a work run answered skips its reply run, so the work run's own handoff registers it.
+test('work run: a feature-request handoff of its own registers the petición; one already registered merges, never a second', async () => {
+  const requests = createRequests({ profile: PROFILE, file: ':memory:' });
+  let n = 0;
+  const s = working({
+    contacts: LIVE_AUTO, requests,
+    reply: () => (n++ ? ACTION_REPLY : { bubbles: ['va'], handoff: featureHandoff(), implement: null }),
+    work: { ...WORK_OUT, handoff: featureHandoff(), proposals: [] },
+  });
+  await triggered(s, 'quiero un reporte');
+  assert.equal(s.calls.work.length, 0);
+  await triggered(s, 'y que salga por colonia');
+  assert.equal(s.calls.work.length, 1);
+  assert.deepEqual(requests.list().map((r) => r.handoffCount), [2]);
+  assert.equal(s.toSelf().filter((l) => l.startsWith('PETICIÓN #')).length, 2, s.toSelf().join('\n---\n'));
+});
+
+test('work run: a feature-request handoff in shadow registers a [sombra] petición', async () => {
+  const requests = createRequests({ profile: PROFILE, file: ':memory:' });
+  const s = working({ requests, work: { ...WORK_OUT, handoff: featureHandoff(), proposals: [] } });
+  await triggered(s);
+  const [r] = requests.list();
+  assert.equal(r?.shadow, true);
+  assert.ok(s.toSelf().includes(`[sombra] PETICIÓN #${r.id} · WA · Bea: reporte de becas por colonia`), s.toSelf().join('\n---\n'));
 });
 
 test('work run: an APPROVE vetoed by a blocking handoff does not bring the ack back; only the work run answers', async () => {
