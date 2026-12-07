@@ -2617,6 +2617,88 @@ test('work run: while one already runs for the chat, the reply run answers the n
   assert.deepEqual(s.toContact(BEA), ['va, lo reviso']);
 });
 
+// The reply run's ack is held, not dropped: it goes out whenever the work run will not answer.
+const LIVE_AUTO = AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c));
+
+test('work run: an APPROVE vetoed by a blocking handoff does not bring the ack back; only the work run answers', async () => {
+  const s = setup({
+    contacts: [autoContact({ autonomous: true })], state: { shadow: false }, actions: fakeActions(), work: WORK_OUT,
+    reply: { bubbles: ['ya quedo aprobada'], handoff: { type: 'bug', blocking: true, fields: { summary: 'no carga' }, raw: '' }, implement: null, approve: { folios: ['X-26'] } },
+  });
+  await s.msg(AUTO, 'no carga la X-26');
+  await s.advance(DELAY);
+  await settle();
+  assert.deepEqual(s.toContact(AUTO), ['ya revisé: el registro 12 sigue abierto', 'te preparo el cierre']);
+});
+
+test('work run: a reply run whose ack is held records no feedback draft (it would read as the agent staying silent)', async () => {
+  const feedback = fakeFeedback();
+  const s = working({ feedback });
+  await triggered(s);
+  assert.equal(s.calls.work.length, 1);
+  assert.ok(!feedback.calls.some((c) => c[0] === 'draft'), JSON.stringify(feedback.calls));
+});
+
+test('work run: the chat\'s slot taken while the reply run acts (an /investigar retry) -> the held ack is sent', async () => {
+  let n = 0;
+  let arm = false;
+  const s = working({
+    contacts: LIVE_AUTO,
+    work: () => (++n === 1 ? Promise.reject(new Error('timeout')) : new Promise(() => {})),
+    wa: { sendText: async (jid, text) => { if (arm && jid === SELF && text.startsWith('HANDOFF')) { arm = false; await self(s, '/investigar 1'); } s.log.push(['send', jid, text]); return `B${s.log.length}`; } },
+  });
+  await triggered(s);
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso'], 'the failed first run released its ack');
+  arm = true;
+  await triggered(s, 'sigue');
+  assert.equal(s.calls.work.length, 2, 'only the retry runs');
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso', 'va, lo reviso']);
+});
+
+test('work run: an empty REPLY sends the held ack and tells the owner', async () => {
+  const s = working({ contacts: LIVE_AUTO, work: { ...WORK_OUT, bubbles: [] } });
+  await triggered(s);
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso']);
+  assert.ok(s.toSelf().includes('TRABAJO 1 · Bea: terminó sin respuesta para el contacto; le mandé el acuse pendiente'), s.toSelf().join('\n---\n'));
+});
+
+test('work run: a failed run sends the held ack', async () => {
+  const s = working({ contacts: LIVE_AUTO, work: () => Promise.reject(new Error('timeout')) });
+  await triggered(s);
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso']);
+});
+
+test('work run: a delivery error of its REPLY reaches the owner', async () => {
+  const s = working({
+    contacts: LIVE_AUTO,
+    wa: { sendText: async (jid, text) => { if (text.startsWith('ya revisé')) throw new Error('socket cerrado'); s.log.push(['send', jid, text]); return 'B0'; } },
+  });
+  await triggered(s);
+  assert.ok(s.toSelf().some((m) => m.startsWith('ERROR deliver · Bea') && m.includes('socket cerrado')), s.toSelf().join('\n---\n'));
+});
+
+test('work run: a restart mid-run sends the held ack and tells the owner', async () => {
+  const s = working({ contacts: LIVE_AUTO, work: () => new Promise(() => {}) });
+  await triggered(s);
+  assert.deepEqual(s.toContact(BEA), []);
+  s.timers.clear();
+  await s.make().restorePending();
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso']);
+  assert.ok(s.toSelf().includes('TRABAJO interrumpido por un reinicio · Bea: le mando el acuse pendiente'), s.toSelf().join('\n---\n'));
+});
+
+test('work run: the owner writing in the chat drops the held ack; a failed run then sends nothing', async () => {
+  let fail;
+  const s = working({ contacts: LIVE_AUTO, work: () => new Promise((_, reject) => { fail = reject; }) });
+  await triggered(s);
+  await s.msg(BEA, 'yo lo veo', { fromMe: true });
+  assert.equal(s.store.getHeld(BEA), undefined);
+  fail(new Error('timeout'));
+  await settle();
+  assert.deepEqual(s.toContact(BEA), []);
+  assert.ok(!s.toSelf().some((m) => m.includes('va, lo reviso')), s.toSelf().join('\n---\n'));
+});
+
 test('work run: a failed send to the contact still leaves the proposal persisted and posted to the owner', async () => {
   const s = working({
     contacts: AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c)),

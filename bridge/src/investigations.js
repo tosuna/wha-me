@@ -20,7 +20,8 @@ export const awsPreflight = () => promisify(nodeExecFile)('aws', ['sts', 'get-ca
 // paused: () => the owner's /pausa; hasInfra(contact): its tenant has knowledge.tenants.<t>.infra.
 // transcriptOf(jid): the chat as it is now, read at each launch: it then holds the bubbles the reply run just sent.
 // parse(text, { propose }): propose for work runs. onWork({ n, jid, contact }, out, run): a finished work run's output (bridge.js).
-export function createInvestigations({ agent, parse, say, notify, trace, runLog, send, paused, hasInfra, transcriptOf, preflight = awsPreflight, log, onWork }) {
+// onWorkFailed({ n, jid, contact }): a work run that failed or waits for AWS: it will not answer the contact (bridge.js).
+export function createInvestigations({ agent, parse, say, notify, trace, runLog, send, paused, hasInfra, transcriptOf, preflight = awsPreflight, log, onWork, onWorkFailed }) {
   // ponytail: in memory, numbered per process; a restart loses open drafts (the owner answers by hand). Persist if that matters.
   const open = new Map(); // n -> { n, jid, contact, handoff, health, topics, work, state, bubbles }
   let next = 0;
@@ -28,6 +29,7 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
 
   async function waitForAws(i, line) {
     i.state = 'pending-credential';
+    if (i.work) await onWorkFailed(i);
     notify({ title: 'wha-me', message: `AWS vencido: ${noun(i)} en espera`, key: 'investigation-aws' });
     await say(`${noun(i).toUpperCase()} en espera · ${i.contact.name}: la sesión de AWS se venció o no responde (${line}). Corre \`aws login\` en la Mac y manda /investigar ${i.n} para reintentar.`);
   }
@@ -62,6 +64,7 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
       t.decision({ error: e });
       run.fail(e);
       i.state = 'failed';
+      if (i.work) await onWorkFailed(i);
       return say(`${noun(i).toUpperCase()} ${n} falló · ${contact.name}: ${e.message}. Manda /investigar ${n} para reintentar.`);
     }
     t.decision(out);
@@ -89,15 +92,19 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
   return {
     // Before acting on a reply run: true when maybeStart will launch a work run, whose REPLY then answers the contact.
     willWork: ({ jid, contact, handoff }) => isWork(contact, handoff) && !runningIn(jid),
-    // After a reply run (bridge.js reply), shadow or live. Never awaits the investigation.
+    // After a reply run (bridge.js reply), shadow or live. Never awaits the investigation. -> true when one started.
     maybeStart({ jid, contact, handoff, health, topics }) {
       const work = isWork(contact, handoff);
-      if (!work && (!contact.investigate || !TRIGGERS.has(handoff?.type) || !hasInfra(contact))) return;
+      if (!work && (!contact.investigate || !TRIGGERS.has(handoff?.type) || !hasInfra(contact))) return false;
       const running = runningIn(jid);
-      if (running) return log(`[${contact.name}] ${noun(running)} ${running.n} en curso: se ignora el nuevo ${handoff.type}`);
+      if (running) {
+        log(`[${contact.name}] ${noun(running)} ${running.n} en curso: se ignora el nuevo ${handoff.type}`);
+        return false;
+      }
       const i = { n: ++next, jid, contact, handoff, health, topics, work };
       open.set(i.n, i);
       start(i);
+      return true;
     },
     // /investigar <arg> -> reply text, or null when launch() posts its own messages.
     async handle(arg) {
