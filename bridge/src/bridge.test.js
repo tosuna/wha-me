@@ -2583,6 +2583,7 @@ test('work run: a live contact gets its REPLY sent; the handoff is stored; a PRO
   const s = working({ contacts: AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c)), work: { ...WORK_OUT, handoff: { type: 'follow-up', blocking: true, fields: { summary: 'confirmar fecha' } } } });
   await triggered(s);
   assert.deepEqual(s.toContact(BEA), ['ya revisé: el registro 12 sigue abierto', 'te preparo el cierre']);
+  assert.equal(s.calls.work.length, 1, 'nobody wrote meanwhile: no relaunch');
   assert.equal(s.toSelf().at(-1), PROPUESTA_1());
   assert.ok(s.toSelf().some((m) => m.startsWith('HANDOFF · WA · Bea\ntype: follow-up')));
   assert.ok(s.store.getHandoffs(BEA).some((h) => h.type === 'follow-up' && h.blocking));
@@ -2611,11 +2612,66 @@ test('work run: shadow -> the reply run drafts no ack, only its handoff; the wor
   assert.ok(s.toSelf()[0].includes('cerrar el registro 12'), s.toSelf()[0]);
 });
 
-test('work run: while one already runs for the chat, the reply run answers the new messages itself', async () => {
-  const s = working({ contacts: AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c)), work: () => new Promise(() => {}) });
+// The active run relaunches with the new messages (below), so a reply run meanwhile holds its ack for it, like any delegation.
+test('work run: a reply run with a work-trigger handoff while one runs holds its ack; the relaunch\'s REPLY clears it', async () => {
+  let first;
+  const W2 = { ...WORK_OUT, bubbles: ['ya con todo'], proposals: [] };
+  const s = working({ contacts: LIVE_AUTO, work: () => (first ? W2 : new Promise((r) => { first = r; })) });
   await triggered(s);
   await triggered(s, 'sigue');
+  assert.deepEqual(s.toContact(BEA), []);
+  assert.deepEqual(s.store.getHeld(BEA)?.bubbles, ['va, lo reviso']);
+  first(WORK_OUT);
+  await settle();
+  assert.equal(s.calls.work.length, 2);
+  assert.deepEqual(s.toContact(BEA), ['ya con todo']);
+  assert.equal(s.store.getHeld(BEA), undefined);
+});
+
+test('work run: the ack held while one runs goes out if the relaunch fails', async () => {
+  let first;
+  const s = working({ contacts: LIVE_AUTO, work: () => (first ? Promise.reject(new Error('timeout')) : new Promise((r) => { first = r; })) });
+  await triggered(s);
+  await triggered(s, 'sigue');
+  first(WORK_OUT);
+  await settle();
   assert.deepEqual(s.toContact(BEA), ['va, lo reviso']);
+});
+
+// The contact wrote while the run worked from an older transcript: its answer would ignore them (or contradict them).
+test('work run: the contact writes while it runs -> its REPLY and proposals are dropped; one relaunch with the whole chat answers', async () => {
+  let first;
+  const W2 = { ...WORK_OUT, bubbles: ['ya con el 13: te preparo el cierre'], proposals: [] };
+  const s = working({ contacts: LIVE_AUTO, work: () => (first ? W2 : new Promise((r) => { first = r; })) });
+  await triggered(s);
+  await s.msg(BEA, 'mejor el 13');
+  first(WORK_OUT);
+  await settle();
+  assert.equal(s.calls.work.length, 2);
+  assert.deepEqual(s.calls.work[1].transcript.map((e) => e.text), ['no carga', 'mejor el 13']);
+  assert.deepEqual(s.calls.work[1].previous, { reply: WORK_OUT.bubbles.join('\n'), evidence: '' });
+  assert.equal(s.calls.work[0].previous, undefined);
+  assert.deepEqual(s.toContact(BEA), W2.bubbles);
+  assert.deepEqual(s.store.getProposals(), []);
+  assert.ok(s.toSelf().includes('TRABAJO 1 · Bea: llegaron mensajes nuevos mientras corría; lo relanzo con toda la conversación'), s.toSelf().join('\n---\n'));
+  await s.advance(DELAY);
+  assert.equal(s.calls.reply.length, 1, 'the relaunch answers those messages: their own reply run is cancelled');
+});
+
+test('work run: the contact writes again during the relaunch -> it goes out anyway with a notice; no third run', async () => {
+  let first;
+  let second;
+  const s = working({ contacts: LIVE_AUTO, work: () => (!first ? new Promise((r) => { first = r; }) : new Promise((r) => { second = r; })) });
+  await triggered(s);
+  await s.msg(BEA, 'mejor el 13');
+  first(WORK_OUT);
+  await settle();
+  await s.msg(BEA, 'o el 14');
+  second({ ...WORK_OUT, proposals: [] });
+  await settle();
+  assert.equal(s.calls.work.length, 2);
+  assert.deepEqual(s.toContact(BEA), WORK_OUT.bubbles);
+  assert.ok(s.toSelf().includes('TRABAJO 1 · Bea: llegaron mensajes nuevos también durante el relanzamiento; mando su respuesta de todos modos'), s.toSelf().join('\n---\n'));
 });
 
 // The reply run's ack is held, not dropped: it goes out whenever the work run will not answer.
@@ -2640,7 +2696,7 @@ test('work run: a reply run whose ack is held records no feedback draft (it woul
   assert.ok(!feedback.calls.some((c) => c[0] === 'draft'), JSON.stringify(feedback.calls));
 });
 
-test('work run: the chat\'s slot taken while the reply run acts (an /investigar retry) -> the held ack is sent', async () => {
+test('work run: the chat\'s slot taken while the reply run acts (an /investigar retry) -> the ack stays held for that run', async () => {
   let n = 0;
   let arm = false;
   const s = working({
@@ -2653,18 +2709,19 @@ test('work run: the chat\'s slot taken while the reply run acts (an /investigar 
   arm = true;
   await triggered(s, 'sigue');
   assert.equal(s.calls.work.length, 2, 'only the retry runs');
-  assert.deepEqual(s.toContact(BEA), ['va, lo reviso', 'va, lo reviso']);
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso']);
+  assert.deepEqual(s.store.getHeld(BEA)?.bubbles, ['va, lo reviso']);
 });
 
-// Decided once: a run active when the reply run decides keeps this batch off a work run, even if it ends during the ack.
-test('work run: a run active at decision time keeps the batch off a new work run, even if it ends while the ack is sent', async () => {
+// Decided once: a run active when the reply run decides keeps this batch off a work run of its own, even if it ends meanwhile.
+test('work run: a run active at decision time that ends while the reply run acts relaunches; the batch gets no work run of its own', async () => {
   let finish;
   let arm = false;
   const s = working({
     contacts: LIVE_AUTO,
-    work: () => (finish ? WORK_OUT : new Promise((r) => { finish = r; })),
+    work: () => (finish ? { ...WORK_OUT, proposals: [] } : new Promise((r) => { finish = r; })),
     wa: { sendText: async (jid, text) => {
-      if (arm && jid === BEA) { arm = false; finish(WORK_OUT); await settle(); }
+      if (arm && jid === SELF && text.startsWith('HANDOFF')) { arm = false; finish(WORK_OUT); await settle(); }
       s.log.push(['send', jid, text]);
       return `B${s.log.length}`;
     } },
@@ -2673,8 +2730,9 @@ test('work run: a run active at decision time keeps the batch off a new work run
   arm = true;
   await triggered(s, 'sigue');
   await settle();
-  assert.equal(s.calls.work.length, 1, 'no second work run for the batch the reply run already answered');
+  assert.equal(s.calls.work.length, 2, 'the first run and its relaunch, nothing else');
   assert.ok(s.logs.some((l) => /Bea.*trabajo 1 en curso/.test(l)), s.logs.join('\n'));
+  assert.deepEqual(s.toContact(BEA), WORK_OUT.bubbles);
 });
 
 // The batch's pending reply re-runs after a restart: releasing its held ack too would answer the batch twice.

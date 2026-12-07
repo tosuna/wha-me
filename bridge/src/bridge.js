@@ -208,6 +208,8 @@ export function createBridge({
     agent, parse: (text, opts) => core.parseAgentOutput(text, { idPattern: actions.idPattern, ...opts }), say, notify, trace, runLog,
     send: (jid, bubbles) => sendBubbles(jid, bubbles), paused: () => !!store.getState().paused, hasInfra, transcriptOf: (jid) => store.getTranscript(jid), preflight, log, onWork: (i, out, run) => workDone(i, out, run),
     onWorkFailed: (i) => releaseHeld(i.jid, i.contact),
+    askedOf: (jid) => asked.get(jid) ?? 0,
+    cancelReply: (jid) => { debouncer.cancel(jid); store.clearPending(jid); },
   });
   const contactOf = (jid) => core.lookupContact(contacts, jid);
   const memoryChatOf = (jid) => (contactOf(jid) ? null : core.lookupContact(memoryChats.list(), jid)); // contacts.json wins
@@ -555,8 +557,9 @@ export function createBridge({
     run.finish({ result: raw, decision: out, outcome });
     // A held ack is not the agent staying silent: feedback.js would pair it as `missed`.
     if (!delegated) feedbackOf(jid).draft({ runId: run.id, jid, contact, out, outcome, transcript });
-    // Another work run took the chat meanwhile (a reply run, an /investigar retry): it does not own this batch.
-    if (!investigations.maybeStart({ jid, contact, handoff: out.handoff, health: results, topics: recalled, busy: activeRun }) && delegated) await releaseHeld(jid, contact);
+    // No run of its own (one was active, or took the chat meanwhile): the held ack waits for the running one, which answers
+    // this batch too (investigations.js relaunch) or releases it; none left running -> it goes out now.
+    if (!investigations.maybeStart({ jid, contact, handoff: out.handoff, health: results, topics: recalled, busy: activeRun }) && delegated && !investigations.isRunning(jid)) await releaseHeld(jid, contact);
   }
 
   // What happens to a parsed reply; resolves its run-log outcome.
