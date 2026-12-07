@@ -209,6 +209,7 @@ export function createBridge({
     send: (jid, bubbles) => sendBubbles(jid, bubbles), paused: () => !!store.getState().paused, hasInfra, transcriptOf: (jid) => store.getTranscript(jid), preflight, log, onWork: (i, out, run) => workDone(i, out, run),
     onWorkFailed: (i) => releaseHeld(i.jid, i.contact),
     askedOf: (jid) => asked.get(jid) ?? 0,
+    openRequestsOf: (jid) => requests.open(jid, { shadow: shadowFor(jid) }),
     askedSeq: (jid) => lastAskSeq(contactOf(jid), store.getTranscript(jid)),
   });
   const contactOf = (jid) => core.lookupContact(contacts, jid);
@@ -239,11 +240,11 @@ export function createBridge({
   const ownerActive = (jid) => core.isOwnerActive(store.getLastManualFromMeAt(jid), clock.now());
   // The newest message that schedules a reply (a group: a respondTo member's), by arrival seq (store.js), never WhatsApp
   // time: a late message can carry an older one. Compared with store.getAnswered(jid): newer = something the contact wrote
-  // that no delivered answer covered yet. -> seq; 0 when none; Infinity for an entry stored before the seq (unknown: never
-  // counts as answered, and marks nothing).
+  // that no delivered answer covered yet. -> seq; Infinity when unknown (an entry stored before the seq, or none left: the
+  // transcript keeps 30 entries and banter can push the trigger out): never counts as answered, and marks nothing.
   const lastAskSeq = (contact, transcript) => {
     const e = transcript.findLast(contact?.type === 'group' ? (x) => x.respondTo : (x) => x.author === 'CONTACTO');
-    return e ? e.seq ?? Infinity : 0;
+    return e?.seq ?? Infinity;
   };
 
   // --- topic memory ---
@@ -721,7 +722,7 @@ export function createBridge({
       } else {
         // Its REPLY did not reach the contact: blocked -> the held ack (through the same guard) answers instead; withheld ->
         // nothing may reach them, that ack included; deferred -> kept, the opening's send clears it.
-        const sent = await deliver(jid, contact, bubbles, [], undefined, covers);
+        const sent = await deliver(jid, contact, bubbles, [], undefined, covers, ack ?? null);
         if (sent === 'blocked' && ack) await releaseHeld(jid, contact, ack);
         else if (sent === 'withheld' && ack) store.clearHeld(jid, ack);
         if (handoff) await say(fmtHandoff(jid, contact, handoff));
@@ -848,7 +849,8 @@ export function createBridge({
 
   // false = blocked by the secret guard or a canceled fallback (nothing sent).
   // The first bubble quotes the latest triggering group message, if any.
-  async function sendBubbles(jid, bubbles, held) {
+  // owned: the held ack this send answers (a work REPLY, captured before its awaits); null = none. Omitted: whatever is held.
+  async function sendBubbles(jid, bubbles, held, owned) {
     const canceled = () => held && store.getHeld(jid) !== held;
     if (canceled()) return false;
     if (bubbles.some(leaks)) {
@@ -867,7 +869,7 @@ export function createBridge({
         await clock.sleep(Math.min(left, COMPOSING_REFRESH_MS));
       }
       if (first && canceled()) return false;
-      const ack = first ? store.getHeld(jid) : null; // the contact got an answer: that held ack would repeat it
+      const ack = first ? (owned === undefined ? store.getHeld(jid) : owned) : null; // the contact got an answer: that ack would repeat it
       const id = await (quoted ? wa.sendText(jid, text, { quoted }) : wa.sendText(jid, text));
       if (ack) store.clearHeld(jid, ack);
       first = false;
@@ -1020,7 +1022,7 @@ export function createBridge({
   // files: an execution's outbox files ({ path, name, mimetype }), sent after the bubbles (none if those were blocked).
   // -> 'sent' | 'deferred' (to the next opening) | 'withheld' (shadow, paused, owner active: a draft to the owner) |
   // 'blocked' (secret guard) | 'canceled' (the held ack was replaced meanwhile) | null (nothing to deliver).
-  async function deliver(jid, contact, bubbles, files = [], held, covers) {
+  async function deliver(jid, contact, bubbles, files = [], held, covers, owned) {
     if (!bubbles?.length && !files.length) return null;
     const st = store.getState();
     // Held for the owner to send themselves; ownerActive = they are handling the chat right now.
@@ -1031,11 +1033,11 @@ export function createBridge({
       return 'withheld';
     }
     if (!inHours(jid)) {
-      clock.setTimer(() => (held ? releaseHeld(jid, contact, held) : deliver(jid, contact, bubbles, files, undefined, covers))
+      clock.setTimer(() => (held ? releaseHeld(jid, contact, held) : deliver(jid, contact, bubbles, files, undefined, covers, owned))
         .catch((e) => say(`ERROR deliver · ${contact.name}\n${e.message}`)), msUntilOpening());
       return 'deferred';
     }
-    if (!(await sendBubbles(jid, bubbles, held))) return held && store.getHeld(jid) !== held ? 'canceled' : 'blocked';
+    if (!(await sendBubbles(jid, bubbles, held, owned))) return held && store.getHeld(jid) !== held ? 'canceled' : 'blocked';
     for (const f of files) await sendFile(jid, contact, f);
     store.setAnswered(jid, covers); // once all of it went out (a work run's REPLY; nothing to mark otherwise)
     return 'sent';

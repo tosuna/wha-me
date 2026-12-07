@@ -22,7 +22,8 @@ export const awsPreflight = () => promisify(nodeExecFile)('aws', ['sts', 'get-ca
 // parse(text, { propose }): propose for work runs. onWork({ n, jid, contact }, out, run): a finished work run's output (bridge.js).
 // onWorkFailed({ n, jid, contact }): a work run that failed or waits for AWS: it will not answer the contact (bridge.js).
 // askedOf(jid) / askedSeq(jid): the chat's count of messages that schedule a reply, and the newest one's arrival seq (bridge.js).
-export function createInvestigations({ agent, parse, say, notify, trace, runLog, send, paused, hasInfra, transcriptOf, preflight = awsPreflight, log, onWork, onWorkFailed, askedOf, askedSeq }) {
+// openRequestsOf(jid): the chat's open Peticiones, read at each launch like the transcript (a handoff's same_as).
+export function createInvestigations({ agent, parse, say, notify, trace, runLog, send, paused, hasInfra, transcriptOf, openRequestsOf, preflight = awsPreflight, log, onWork, onWorkFailed, askedOf, askedSeq }) {
   // ponytail: in memory, numbered per process; a restart loses open drafts (the owner answers by hand). Persist if that matters.
   const open = new Map(); // n -> { n, jid, contact, handoff, health, topics, work, state, bubbles, relaunched, previous, covers }
   let next = 0;
@@ -71,7 +72,7 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
     i.covers = askedSeq(jid); // the newest message it reads: what its REPLY answers (bridge.js answered mark)
     try {
       const onEvent = (e) => { t.event(e); run.event(e); };
-      r = await agent[i.work ? 'runWork' : 'runInvestigation']({ contact, transcript: transcriptOf(jid), health: i.health, topics: i.topics, handoff: i.handoff, onEvent, ...(i.noInfra && { infra: false }), ...(i.previous && { previous: i.previous }) });
+      r = await agent[i.work ? 'runWork' : 'runInvestigation']({ contact, transcript: transcriptOf(jid), openRequests: openRequestsOf(jid), health: i.health, topics: i.topics, handoff: i.handoff, onEvent, ...(i.noInfra && { infra: false }), ...(i.previous && { previous: i.previous }) });
       out = parse(r.result, { propose: !!i.work });
     } catch (e) {
       t.decision({ error: e });

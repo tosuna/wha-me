@@ -2314,6 +2314,17 @@ test('persona group: other members writing (before or during the run) neither ca
   assert.deepEqual(s.calls.reply[0].transcript.map((e) => e.author), ['Ana', 'Julián']);
 });
 
+// The transcript keeps the last 30 entries: friends' banter can push the trigger out before the timer fires. Not found is
+// unknown, never answered.
+test('persona group: a trigger pushed out of the transcript by banter still gets its reply', async () => {
+  const s = personaSetup({ core: { personaDelayMs: () => DELAY } });
+  await pmsg(s, ['ana@lid'], 'te va a salir mal');
+  for (let k = 0; k < 31; k++) await pmsg(s, ['x@lid'], `jaja ${k}`, { pushName: 'Julián' });
+  assert.ok(!s.store.getTranscript(PGRP).some((e) => e.respondTo), 'the trigger left the transcript');
+  await s.advance(DELAY);
+  assert.equal(s.calls.reply.length, 1);
+});
+
 test('persona group: the owner writing still cancels the pending reply', async () => {
   const s = personaSetup({ core: { personaDelayMs: () => DELAY } });
   await pmsg(s, ['ana@lid'], 'te va a salir mal');
@@ -2871,6 +2882,27 @@ test('work run: a newer ack stored while its petición is posted survives its wi
   });
   await triggered(s);
   assert.deepEqual(s.store.getHeld(BEA)?.bubbles, ['nuevo']);
+});
+
+// The typing delay is an await too: a newer batch's ack stored meanwhile is not the one this REPLY answers.
+test('work run: a newer ack stored while its REPLY is typed survives the successful delivery', async () => {
+  let s;
+  let stored = false;
+  s = working({
+    contacts: LIVE_AUTO,
+    wa: { sendPresence: async (jid, type) => { if (jid === BEA && !stored) { stored = true; s.store.setHeld(BEA, ['nuevo']); } s.log.push(['presence', jid, type]); } },
+  });
+  await triggered(s);
+  assert.deepEqual(s.toContact(BEA), WORK_OUT.bubbles);
+  assert.deepEqual(s.store.getHeld(BEA)?.bubbles, ['nuevo']);
+});
+
+test('work run: gets the chat\'s open requests (same shadow scope as a reply run), for a handoff\'s same_as', async () => {
+  const requests = createRequests({ profile: PROFILE, file: ':memory:' });
+  const s = working({ contacts: LIVE_AUTO, requests });
+  const r = requests.fromHandoff(BEA, LIVE_AUTO.find((c) => c.jid === BEA), featureHandoff(), { shadow: false });
+  await triggered(s);
+  assert.deepEqual(s.calls.work[0].openRequests.map((x) => x.id), [r.id]);
 });
 
 // The work record is gone by then: a restart during the petición notice must not lose its proposals.
