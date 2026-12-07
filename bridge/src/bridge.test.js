@@ -2656,6 +2656,54 @@ test('work run: the chat\'s slot taken while the reply run acts (an /investigar 
   assert.deepEqual(s.toContact(BEA), ['va, lo reviso', 'va, lo reviso']);
 });
 
+// Decided once: a run active when the reply run decides keeps this batch off a work run, even if it ends during the ack.
+test('work run: a run active at decision time keeps the batch off a new work run, even if it ends while the ack is sent', async () => {
+  let finish;
+  let arm = false;
+  const s = working({
+    contacts: LIVE_AUTO,
+    work: () => (finish ? WORK_OUT : new Promise((r) => { finish = r; })),
+    wa: { sendText: async (jid, text) => {
+      if (arm && jid === BEA) { arm = false; finish(WORK_OUT); await settle(); }
+      s.log.push(['send', jid, text]);
+      return `B${s.log.length}`;
+    } },
+  });
+  await triggered(s);
+  arm = true;
+  await triggered(s, 'sigue');
+  await settle();
+  assert.equal(s.calls.work.length, 1, 'no second work run for the batch the reply run already answered');
+  assert.ok(s.logs.some((l) => /Bea.*trabajo 1 en curso/.test(l)), s.logs.join('\n'));
+});
+
+// The batch's pending reply re-runs after a restart: releasing its held ack too would answer the batch twice.
+test('restorePending: a chat whose reply is still pending drops its held ack; the re-run reply answers', async () => {
+  const s = setup({ state: { shadow: false } });
+  s.store.setHeld(BEA, ['acuse']);
+  s.store.setPending(BEA, s.now());
+  await s.bridge.restorePending();
+  assert.equal(s.store.getHeld(BEA), undefined);
+  await s.advance(DELAY);
+  assert.equal(s.calls.reply.length, 1);
+  assert.ok(!s.toContact(BEA).includes('acuse'), s.toContact(BEA).join(' | '));
+});
+
+// A hold that outlived a rollback (or any long stop) is stale: never replayed to the contact.
+test('restorePending: a held ack older than the max age, or without its time, is discarded with a notice', async () => {
+  const s = setup({ state: { shadow: false } });
+  s.store.setHeld(BEA, ['acuse viejo'], s.now() - 3 * 3_600_000);
+  s.store.getAllHeld()[DALIA] = { bubbles: ['sin hora'] }; // written before holds carried their time
+  s.store.setHeld(INIGO, ['acuse reciente'], s.now() - 60_000);
+  await s.bridge.restorePending();
+  assert.deepEqual(s.toContact(BEA), []);
+  assert.deepEqual(s.toContact(DALIA), []);
+  assert.deepEqual(s.toContact(INIGO), ['acuse reciente']);
+  assert.equal(s.store.getHeld(BEA), undefined);
+  assert.equal(s.store.getHeld(DALIA), undefined);
+  assert.ok(s.toSelf().includes('acuse pendiente descartado · Bea: llevaba más de 2 h guardado'), s.toSelf().join('\n---\n'));
+});
+
 test('work run: an empty REPLY sends the held ack and tells the owner', async () => {
   const s = working({ contacts: LIVE_AUTO, work: { ...WORK_OUT, bubbles: [] } });
   await triggered(s);
@@ -2715,7 +2763,8 @@ test('restorePending: keeps an unsent fallback, skips replay after a partial sen
   s.store.setHeld(INIGO, ['otro chat']);
   s.store.setPending(INIGO, s.now());
   await s.bridge.restorePending();
-  assert.deepEqual(s.toContact(INIGO), ['otro chat']);
+  assert.deepEqual(s.toContact(INIGO), [], 'its pending reply answers the batch');
+  assert.equal(s.store.getHeld(INIGO), undefined);
   assert.ok(s.toSelf().includes('restored pending replies: Íñigo Muestra'));
   assert.ok(s.toSelf().some((m) => m.startsWith('ERROR deliver · Bea')));
   assert.ok(s.toSelf().some((m) => m.startsWith('ERROR deliver · Dalia')));
