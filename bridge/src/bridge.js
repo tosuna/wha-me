@@ -208,6 +208,8 @@ export function createBridge({
     agent, parse: (text, opts) => core.parseAgentOutput(text, { idPattern: actions.idPattern, ...opts }), say, notify, trace, runLog,
     send: (jid, bubbles) => sendBubbles(jid, bubbles), paused: () => !!store.getState().paused, hasInfra, transcriptOf: (jid) => store.getTranscript(jid), preflight, log, onWork: (i, out, run) => workDone(i, out, run),
     onWorkFailed: (i) => releaseHeld(i.jid, i.contact),
+    askedOf: (jid) => asked.get(jid) ?? 0,
+    askedSeq: (jid) => lastAskSeq(contactOf(jid), store.getTranscript(jid)),
   });
   const contactOf = (jid) => core.lookupContact(contacts, jid);
   const memoryChatOf = (jid) => (contactOf(jid) ? null : core.lookupContact(memoryChats.list(), jid)); // contacts.json wins
@@ -235,6 +237,14 @@ export function createBridge({
   // Shadow is for watching the agent: no human-like delay and no business-hours wait (nothing reaches the contact).
   const replyDelay = (jid) => (shadowFor(jid) ? core.shadowDelayMs() : isPersona(contactOf(jid)) ? core.personaDelayMs() : core.replyDelayMs());
   const ownerActive = (jid) => core.isOwnerActive(store.getLastManualFromMeAt(jid), clock.now());
+  // The newest message that schedules a reply (a group: a respondTo member's), by arrival seq (store.js), never WhatsApp
+  // time: a late message can carry an older one. Compared with store.getAnswered(jid): newer = something the contact wrote
+  // that no delivered answer covered yet. -> seq; 0 when none; Infinity for an entry stored before the seq (unknown: never
+  // counts as answered, and marks nothing).
+  const lastAskSeq = (contact, transcript) => {
+    const e = transcript.findLast(contact?.type === 'group' ? (x) => x.respondTo : (x) => x.author === 'CONTACTO');
+    return e ? e.seq ?? Infinity : 0;
+  };
 
   // --- topic memory ---
   const archiveTimers = new Map(); // chat key -> quiet timer
@@ -495,6 +505,12 @@ export function createBridge({
     if (busy.has(jid)) return schedule(jid, replyDelay(jid));
 
     const contact = contactOf(jid);
+    // Everything the contact wrote is answered already (a work run's REPLY; a replay after a restart): nothing to do. A
+    // portal note (askContact) always runs.
+    if (!notes.has(jid) && lastAskSeq(contact, store.getTranscript(jid)) <= store.getAnswered(jid)) {
+      log(`[${contact.name}] ya contestado: nada nuevo que responder`);
+      return;
+    }
     const group = contact.type === 'group';
     const persona = isPersona(contact);
     const spoke0 = spoke.get(jid) ?? 0;
@@ -506,11 +522,14 @@ export function createBridge({
     let transcript;
     let results;
     let recalled;
+    let note;
+    let covers; // the newest message this run reads: what its answer covers
     let label = contact.name;
     busy.add(jid);
     try {
       results = persona ? [] : await health(); // a persona run gets no health, topics or work data
       transcript = store.getTranscript(jid); // read after the health check, as before: it can take seconds
+      covers = lastAskSeq(contact, transcript);
       const asking = group ? (e) => e.respondTo : (e) => e.author === 'CONTACTO';
       const inbound = transcript.slice(transcript.findLastIndex((e) => !asking(e)) + 1).map((e) => e.text);
       if (group) label = `${contact.name} (grupo, responde a ${transcript.findLast(asking)?.author ?? '?'})`;
@@ -520,7 +539,7 @@ export function createBridge({
       t.memory(recalled);
       t.health(results);
       const onEvent = (e) => { t.event(e); run.event(e); };
-      const note = notes.get(jid);
+      note = notes.get(jid);
       notes.delete(jid);
       const openRequests = requests.open(jid, { shadow: shadowFor(jid) });
       raw = await agent.runReply({ contact, transcript, health: results, topics: recalled, openRequests, onEvent, ...(note && { note }) });
@@ -543,11 +562,26 @@ export function createBridge({
       run.finish({ result: raw, decision: out, outcome: 'superseded' });
       return;
     }
+    // Its messages got answered while it ran (a work run's REPLY): that answer stands. The mark only dedups what reaches the
+    // contact: everything else (handoffs and their alerts, petición, APPROVE, IMPLEMENT) still goes through act()'s checks,
+    // quiet: no bubbles at all (a failed APPROVE's canned ack would repeat that answer too). No work run, no feedback.
+    if (!note && covers <= store.getAnswered(jid)) {
+      log(`[${label}] ya contestado mientras corría: solo sus acciones`);
+      let outcome;
+      try {
+        outcome = await act(jid, contact, { ...out, bubbles: [] }, run, { label, teamSpoke: () => (spoke.get(jid) ?? 0) !== spoke0, quiet: true });
+      } catch (e) {
+        run.fail(e);
+        throw e;
+      }
+      run.finish({ result: raw, decision: out, outcome });
+      return;
+    }
     // A work run will answer this batch: the reply run's ack would be a second message repeating it. act() holds it instead.
-    const { delegated, busy: activeRun } = investigations.planWork({ jid, contact, handoff: out.handoff });
+    const { delegated, busy: activeRun } = investigations.planWork({ jid, contact, handoff: out.handoff, covers });
     let outcome;
     try {
-      outcome = await act(jid, contact, out, run, { label, teamSpoke: () => (spoke.get(jid) ?? 0) !== spoke0, delegated });
+      outcome = await act(jid, contact, out, run, { label, teamSpoke: () => (spoke.get(jid) ?? 0) !== spoke0, delegated, covers });
     } catch (e) {
       run.fail(e);
       throw e;
@@ -555,35 +589,31 @@ export function createBridge({
     run.finish({ result: raw, decision: out, outcome });
     // A held ack is not the agent staying silent: feedback.js would pair it as `missed`.
     if (!delegated) feedbackOf(jid).draft({ runId: run.id, jid, contact, out, outcome, transcript });
-    // Another work run took the chat meanwhile (a reply run, an /investigar retry): it does not own this batch.
-    if (!investigations.maybeStart({ jid, contact, handoff: out.handoff, health: results, topics: recalled, busy: activeRun }) && delegated) await releaseHeld(jid, contact);
+    // No run of its own (one was active, or took the chat meanwhile): the held ack waits for the running one, which answers
+    // this batch too (investigations.js relaunch) or releases it; none left running -> it goes out now.
+    if (!investigations.maybeStart({ jid, contact, handoff: out.handoff, health: results, topics: recalled, busy: activeRun }) && delegated && !investigations.isRunning(jid)) await releaseHeld(jid, contact);
   }
 
   // What happens to a parsed reply; resolves its run-log outcome.
   // label: the contact name, or for a group its name + who triggered; teamSpoke: someone outside respondTo wrote meanwhile.
   // delegated: a work run answers this batch; the final bubbles (after any APPROVE fallback) are held for it (releaseHeld).
-  async function act(jid, contact, out, run, { label = contact.name, teamSpoke = () => false, delegated = false } = {}) {
+  // covers: the newest message the answer covers (lastAskSeq), marked answered once all of it reached the contact.
+  // quiet: its batch is answered already; actions only, nothing reaches the contact (not even a canned ack).
+  async function act(jid, contact, out, run, { label = contact.name, teamSpoke = () => false, delegated = false, covers, quiet = false } = {}) {
     let { bubbles, handoff } = out;
     const shown = delegated ? { ...out, bubbles: [] } : out;
     const { implement, approve } = out;
     // Nothing to say = the agent judged it needs no answer (group or 1:1): no draft, no message.
     if (!bubbles.length && !handoff && !implement && !approve) {
       log(`[${contact.name}] silencio: nada que responder`);
-      return 'silent';
+      return quiet ? 'answered' : 'silent';
     }
     // The agent's own blocking judgment (e.g. an incident) always vetoes an APPROVE in the same run.
     const veto = approve && handoff?.blocking ? `el agente marcó el caso como bloqueante (${handoff.type})` : null;
     // Persisted for the portal before any early return, shadow drafts included (never for /simular: the sim has no store).
     if (handoff) store.addHandoff(jid, { type: handoff.type, blocking: handoff.blocking, summary: handoff.fields?.summary ?? '', at: clock.now().getTime(), shadow: shadowFor(jid) });
     // Peticiones: shadow too (flagged), even if the draft is discarded below; never for /simular.
-    if (handoff?.type === 'feature-request') {
-      const shadow = shadowFor(jid);
-      const r = requests.fromHandoff(jid, contact, handoff, { shadow });
-      if (r) {
-        await say(`${shadow ? '[sombra] ' : ''}PETICIÓN #${r.id} · ${via(jid)} · ${contact.name}: ${r.summary}`);
-        remember(jid, `petición #${r.id} registrada: ${r.summary} (${r.status})`);
-      }
-    }
+    await registerRequest(jid, contact, handoff);
     if (handoff?.blocking) {
       const summary = handoff.fields?.summary || handoff.type;
       notify({ title: 'wha-me: necesitas intervenir', message: `${shadowFor(jid) ? '(sombra) ' : ''}${contact.name}: ${summary}`, key: `handoff:${jid}:${handoff.type}:${summary}` });
@@ -606,7 +636,8 @@ export function createBridge({
       await say(fmtDraft('descartado', jid, { ...contact, name: label }, shown));
       return 'discarded';
     }
-    if (!inHours(jid)) {
+    // Hours keep the agent from writing to contacts late; quiet writes nothing, and a deferred replay would skip it as answered.
+    if (!quiet && !inHours(jid)) {
       defer(jid);
       return 'deferred';
     }
@@ -631,6 +662,7 @@ export function createBridge({
         notify({ title: 'wha-me: necesitas intervenir', message: `${contact.name}: ${summary}`, key: `handoff:${jid}:approval:${summary}` });
       }
     }
+    if (quiet) bubbles = [];
     if (delegated && bubbles.length) {
       store.setHeld(jid, bubbles, clock.now().getTime());
       bubbles = [];
@@ -645,15 +677,19 @@ export function createBridge({
       }
       else await say(`HANDOFF · ${via(jid)} · ${contact.name} (cannot trigger implementation)\n${fmtImplement(implement)}`);
     }
+    // Marked once the whole answer is out and handled: a restart before this replays the reply (it may repeat text).
+    if (bubbles.length) store.setAnswered(jid, covers);
     return bubbles.length ? 'sent' : 'no_reply';
   }
 
   // A finished work run (investigations.js) of an autonomous contact. It ran read-only: its REPLY goes out like a job's
   // (deliver: paused, hours, ownerActive; shadow: a draft), its handoff like act()'s, each PROPOSE becomes a pending proposal
   // for /propuesta. An APPROVE or IMPLEMENT would have an effect, so it is only logged.
-  async function workDone({ n, jid, contact }, out, run) {
+  async function workDone({ n, jid, contact, covers }, out, run) {
     const { bubbles, handoff } = out;
     const shadow = shadowFor(jid);
+    // The ack it answers, read before any await: it already left the active runs, so a newer batch's may land meanwhile.
+    const ack = store.getHeld(jid);
     const effects = [out.approve && 'APPROVE', out.implement && 'IMPLEMENT'].filter(Boolean);
     if (effects.length) log(`[${contact.name}] trabajo ${n}: se ignora ${effects.join(' e ')} (corrida de solo lectura)`);
     if (handoff) {
@@ -661,8 +697,8 @@ export function createBridge({
       store.addHandoff(jid, { type: handoff.type, blocking: handoff.blocking, summary: handoff.fields?.summary ?? '', at: clock.now().getTime(), shadow });
       if (handoff.blocking) notify({ title: 'wha-me: necesitas intervenir', message: `${shadow ? '(sombra) ' : ''}${contact.name}: ${summary}`, key: `handoff:${jid}:${handoff.type}:${summary}` });
     }
-    // Persisted before anything is sent: a failed delivery must not lose them. Posted to the owner even then (finally);
-    // the delivery error still propagates to the run's completion handler. A failed write only drops that proposal.
+    // Persisted before anything is awaited or sent: a restart or a failed delivery must not lose them. Posted to the owner even
+    // then (finally); the delivery error still propagates to the run's completion handler. A failed write only drops that proposal.
     const proposals = [];
     const unsaved = [];
     for (const f of out.proposals ?? []) {
@@ -675,13 +711,19 @@ export function createBridge({
       }
     }
     try {
+      // The batch it answered skips its reply run (answered mark): its own feature request is registered here.
+      await registerRequest(jid, contact, handoff);
       // A delivered REPLY replaces the held ack; an empty REPLY releases it.
-      if (!bubbles.length) await say(`TRABAJO ${n} · ${contact.name}: terminó sin respuesta para el contacto${(await releaseHeld(jid, contact)) ? '; le mandé el acuse pendiente' : ''}`);
+      if (!bubbles.length) await say(`TRABAJO ${n} · ${contact.name}: terminó sin respuesta para el contacto${ack && (await releaseHeld(jid, contact, ack)) === 'sent' ? '; le mandé el acuse pendiente' : ''}`);
       if (shadow) {
-        if (bubbles.length) store.clearHeld(jid);
+        if (bubbles.length && ack) store.clearHeld(jid, ack);
         if (bubbles.length || handoff) await say(fmtDraft('sombra', jid, contact, { bubbles, handoff, implement: null }));
       } else {
-        await deliver(jid, contact, bubbles);
+        // Its REPLY did not reach the contact: blocked -> the held ack (through the same guard) answers instead; withheld ->
+        // nothing may reach them, that ack included; deferred -> kept, the opening's send clears it.
+        const sent = await deliver(jid, contact, bubbles, [], undefined, covers);
+        if (sent === 'blocked' && ack) await releaseHeld(jid, contact, ack);
+        else if (sent === 'withheld' && ack) store.clearHeld(jid, ack);
         if (handoff) await say(fmtHandoff(jid, contact, handoff));
       }
     } catch (e) {
@@ -952,8 +994,19 @@ export function createBridge({
     if (ok) await deliver(job.jid, contact, bubbles);
   }
 
-  // The stored entry's identity lets a deferred release detect cancellation or replacement.
-  // Returns true only when the acknowledgement is sent now.
+  // A feature-request handoff -> a petición (requests.js: an open one of the chat with the same ask absorbs it), its
+  // PETICIÓN self-chat line and an archivist event. Shadow too, flagged.
+  async function registerRequest(jid, contact, handoff) {
+    if (handoff?.type !== 'feature-request') return;
+    const shadow = shadowFor(jid);
+    const r = requests.fromHandoff(jid, contact, handoff, { shadow });
+    if (!r) return;
+    await say(`${shadow ? '[sombra] ' : ''}PETICIÓN #${r.id} · ${via(jid)} · ${contact.name}: ${r.summary}`);
+    remember(jid, `petición #${r.id} registrada: ${r.summary} (${r.status})`);
+  }
+
+  // The stored entry's identity lets a deferred release detect cancellation or replacement. -> deliver()'s status, or
+  // false when there is nothing (left) to release.
   async function releaseHeld(jid, contact, held = store.getHeld(jid)) {
     if (!held || store.getHeld(jid) !== held || releasingHeld.has(held)) return false;
     releasingHeld.add(held);
@@ -965,24 +1018,27 @@ export function createBridge({
   }
 
   // files: an execution's outbox files ({ path, name, mimetype }), sent after the bubbles (none if those were blocked).
-  async function deliver(jid, contact, bubbles, files = [], held) {
-    if (!bubbles?.length && !files.length) return false;
+  // -> 'sent' | 'deferred' (to the next opening) | 'withheld' (shadow, paused, owner active: a draft to the owner) |
+  // 'blocked' (secret guard) | 'canceled' (the held ack was replaced meanwhile) | null (nothing to deliver).
+  async function deliver(jid, contact, bubbles, files = [], held, covers) {
+    if (!bubbles?.length && !files.length) return null;
     const st = store.getState();
     // Held for the owner to send themselves; ownerActive = they are handling the chat right now.
     const shadow = shadowFor(jid);
     if (shadow || st.paused || ownerActive(jid)) {
       if (shadow && held) store.clearHeld(jid);
       await say([`[no enviado · ${via(jid)}] → ${contact.name}:`, ...bubbles, ...(files.length ? [`Archivos: ${files.map((f) => f.path).join(', ')}`] : [])].join('\n\n'));
-      return false;
+      return 'withheld';
     }
     if (!inHours(jid)) {
-      clock.setTimer(() => (held ? releaseHeld(jid, contact, held) : deliver(jid, contact, bubbles, files))
+      clock.setTimer(() => (held ? releaseHeld(jid, contact, held) : deliver(jid, contact, bubbles, files, undefined, covers))
         .catch((e) => say(`ERROR deliver · ${contact.name}\n${e.message}`)), msUntilOpening());
-      return false;
+      return 'deferred';
     }
-    if (!(await sendBubbles(jid, bubbles, held))) return false;
+    if (!(await sendBubbles(jid, bubbles, held))) return held && store.getHeld(jid) !== held ? 'canceled' : 'blocked';
     for (const f of files) await sendFile(jid, contact, f);
-    return true;
+    store.setAnswered(jid, covers); // once all of it went out (a work run's REPLY; nothing to mark otherwise)
+    return 'sent';
   }
 
   return { handleMessage, processQueue, restorePending, sendManual, sendManualSticker, askContact, say, catchUpArchive, simActive: () => sim.active(),

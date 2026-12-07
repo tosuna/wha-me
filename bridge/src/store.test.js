@@ -38,6 +38,18 @@ test('store persists everything across instances and caps transcript at 30', () 
   assert.equal(b.getJobs().length, 1);
 });
 
+// The bridge's own arrival order (bridge.js answered mark): WhatsApp times can arrive out of order, this cannot.
+test('transcript entries get an arrival seq, monotonic across instances; the history file keeps entries as given', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wa-store-'));
+  const a = createStore(dir, { initialState });
+  a.appendTranscript('c', { author: 'CONTACTO', text: 'uno', at: 200 });
+  a.appendTranscript('d', { author: 'CONTACTO', text: 'dos', at: 100 });
+  const b = createStore(dir, { initialState });
+  b.appendTranscript('c', { author: 'CONTACTO', text: 'tres', at: 50 });
+  assert.deepEqual(b.getTranscript('c').map((e) => e.seq), [1, 3]);
+  assert.deepEqual(JSON.parse(readFileSync(historyFile(dir, 'c'), 'utf8').trim().split('\n')[1]), { author: 'CONTACTO', text: 'tres', at: 50 });
+});
+
 test('store persists pending replies and tolerates older store files without them', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wa-store-'));
   writeFileSync(join(dir, 'store.json'), JSON.stringify({ transcripts: {}, lastManual: {}, sentIds: [], state: initialState(), jobs: [] }));
