@@ -83,13 +83,17 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
   }
 
   const start = (i) => void launch(i).catch((e) => log(`investigación ${i.n} (${i.contact.name}): ${e.message}`));
+  const isWork = (contact, handoff) => !!contact.autonomous && WORK_TRIGGERS.has(handoff?.type);
+  const runningIn = (jid) => [...open.values()].find((i) => i.jid === jid && i.state === 'running');
 
   return {
+    // Before acting on a reply run: true when maybeStart will launch a work run, whose REPLY then answers the contact.
+    willWork: ({ jid, contact, handoff }) => isWork(contact, handoff) && !runningIn(jid),
     // After a reply run (bridge.js reply), shadow or live. Never awaits the investigation.
     maybeStart({ jid, contact, handoff, health, topics }) {
-      const work = !!contact.autonomous && WORK_TRIGGERS.has(handoff?.type);
+      const work = isWork(contact, handoff);
       if (!work && (!contact.investigate || !TRIGGERS.has(handoff?.type) || !hasInfra(contact))) return;
-      const running = [...open.values()].find((i) => i.jid === jid && i.state === 'running');
+      const running = runningIn(jid);
       if (running) return log(`[${contact.name}] ${noun(running)} ${running.n} en curso: se ignora el nuevo ${handoff.type}`);
       const i = { n: ++next, jid, contact, handoff, health, topics, work };
       open.set(i.n, i);

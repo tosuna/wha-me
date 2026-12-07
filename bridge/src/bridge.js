@@ -520,6 +520,8 @@ export function createBridge({
       run.finish({ result: raw, decision: out, outcome: 'superseded' });
       return;
     }
+    // A work run will answer this batch: the reply run's ack would be a second message repeating it. Its handoff still stands.
+    if (investigations.willWork({ jid, contact, handoff: out.handoff })) out = { ...out, bubbles: [] };
     let outcome;
     try {
       outcome = await act(jid, contact, out, run, { label, teamSpoke: () => (spoke.get(jid) ?? 0) !== spoke0 });

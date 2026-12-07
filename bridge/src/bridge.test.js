@@ -2581,7 +2581,7 @@ test('work run: shadow -> its REPLY is a [sombra] draft, nothing reaches the con
 test('work run: a live contact gets its REPLY sent; the handoff is stored; a PROPOSE becomes a persisted pending proposal', async () => {
   const s = working({ contacts: AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c)), work: { ...WORK_OUT, handoff: { type: 'follow-up', blocking: true, fields: { summary: 'confirmar fecha' } } } });
   await triggered(s);
-  assert.deepEqual(s.toContact(BEA), ['va, lo reviso', 'ya revisé: el registro 12 sigue abierto', 'te preparo el cierre']);
+  assert.deepEqual(s.toContact(BEA), ['ya revisé: el registro 12 sigue abierto', 'te preparo el cierre']);
   assert.equal(s.toSelf().at(-1), PROPUESTA_1());
   assert.ok(s.toSelf().some((m) => m.startsWith('HANDOFF · WA · Bea\ntype: follow-up')));
   assert.ok(s.store.getHandoffs(BEA).some((h) => h.type === 'follow-up' && h.blocking));
@@ -2591,11 +2591,30 @@ test('work run: a live contact gets its REPLY sent; the handoff is stored; a PRO
   assert.deepEqual({ ...p, createdAt: typeof p.createdAt }, { id: 1, jid: BEA, contact: 'Bea', ...PROP, status: 'pending', createdAt: 'number', shadow: false });
 });
 
-// The reply run already greeted: a work run reading the pre-reply transcript greets again ("Buen dia" twice in two minutes).
-test('work run: sees the bubbles the reply run just sent, not the transcript from before them', async () => {
-  const s = working({ contacts: AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c)) });
+// A work run reading a snapshot answers what was already said; it reads the chat as it is at each launch, retries included.
+test('work run: a retry sees what was written in the chat after the first try', async () => {
+  let fail = true;
+  const s = working({ work: () => { if (fail) { fail = false; return Promise.reject(new Error('timeout')); } return WORK_OUT; } });
   await triggered(s);
-  assert.deepEqual(s.calls.work[0].transcript.map((e) => e.text), ['no carga', 'va, lo reviso']);
+  await s.msg(BEA, 'ya lo cerré yo', { fromMe: true });
+  await self(s, '/investigar 1');
+  await settle();
+  assert.deepEqual(s.calls.work[1].transcript.map((e) => e.text), ['no carga', 'ya lo cerré yo']);
+});
+
+// The reply run's ack and the work run's REPLY were two messages for one batch, the second repeating the first.
+test('work run: shadow -> the reply run drafts no ack, only its handoff; the work run answers', async () => {
+  const s = working();
+  await triggered(s);
+  assert.ok(!s.toSelf()[0].includes('va, lo reviso'), s.toSelf()[0]);
+  assert.ok(s.toSelf()[0].includes('cerrar el registro 12'), s.toSelf()[0]);
+});
+
+test('work run: while one already runs for the chat, the reply run answers the new messages itself', async () => {
+  const s = working({ contacts: AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c)), work: () => new Promise(() => {}) });
+  await triggered(s);
+  await triggered(s, 'sigue');
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso']);
 });
 
 test('work run: a failed send to the contact still leaves the proposal persisted and posted to the owner', async () => {
@@ -2613,7 +2632,7 @@ test('work run: a proposal that cannot be saved is reported; the others are stil
   const add = s.store.addProposal;
   s.store.addProposal = (p) => { if (p.what === 'borrar todo') throw new Error('disco lleno'); return add(p); };
   await triggered(s);
-  assert.deepEqual(s.toContact(BEA), ['va, lo reviso', 'ya revisé: el registro 12 sigue abierto', 'te preparo el cierre']);
+  assert.deepEqual(s.toContact(BEA), ['ya revisé: el registro 12 sigue abierto', 'te preparo el cierre']);
   assert.deepEqual(s.store.getProposals().map((p) => p.what), [PROP.what]);
   assert.ok(s.toSelf().includes(PROPUESTA_1()), s.toSelf().join('\n---\n'));
   assert.ok(s.toSelf().includes('PROPUESTA no guardada · Bea: no pude guardar la propuesta "borrar todo": disco lleno'), s.toSelf().join('\n---\n'));
