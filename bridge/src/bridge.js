@@ -179,6 +179,7 @@ export function createBridge({
     delayMs: () => nextDelay,
   });
   const unread = new Map(); // jid -> message keys to mark read when we answer
+  const releasingHeld = new WeakSet(); // held entries with a release in progress
   const busy = new Set(); // jids with a reply run in flight
   const triggers = new Map(); // group jid -> latest respondTo message { key, message }, quoted by the reply
   const spoke = new Map(); // group jid -> count of messages from anyone outside respondTo (the owner included)
@@ -204,6 +205,7 @@ export function createBridge({
   const investigations = createInvestigations({
     agent, parse: (text, opts) => core.parseAgentOutput(text, { idPattern: actions.idPattern, ...opts }), say, notify, trace, runLog,
     send: (jid, bubbles) => sendBubbles(jid, bubbles), paused: () => !!store.getState().paused, hasInfra, transcriptOf: (jid) => store.getTranscript(jid), preflight, log, onWork: (i, out, run) => workDone(i, out, run),
+    onWorkFailed: (i) => releaseHeld(i.jid, i.contact),
   });
   const contactOf = (jid) => core.lookupContact(contacts, jid);
   const memoryChatOf = (jid) => (contactOf(jid) ? null : core.lookupContact(memoryChats.list(), jid)); // contacts.json wins
@@ -372,6 +374,7 @@ export function createBridge({
       feedbackOf(jid).manual(jid, msg.text, msg.timestamp);
       debouncer.cancel(jid);
       store.clearPending(jid);
+      store.clearHeld(jid); // the owner answers: a held ack would repeat them
       unread.delete(jid);
       return;
     }
@@ -414,6 +417,7 @@ export function createBridge({
       spoke.set(jid, (spoke.get(jid) ?? 0) + 1);
       debouncer.cancel(jid);
       store.clearPending(jid);
+      store.clearHeld(jid);
       unread.delete(jid);
       triggers.delete(jid);
       return;
@@ -453,6 +457,17 @@ export function createBridge({
     for (const p of store.getProposals().filter((x) => x.status === 'running')) {
       store.updateProposal(p.id, { status: 'unknown', finishedAt: now });
       await say(`EJECUCIÓN ${p.id} quedó en estado desconocido tras un reinicio; revisa a mano`);
+    }
+    // A held ack outlived its work run (in memory, lost to the restart): nothing else will answer that batch.
+    for (const jid of Object.keys(store.getAllHeld())) {
+      const contact = contactOf(jid);
+      if (!contact) { store.clearHeld(jid); continue; }
+      await say(`TRABAJO interrumpido por un reinicio · ${contact.name}: le mando el acuse pendiente`);
+      try {
+        await releaseHeld(jid, contact);
+      } catch (e) {
+        await say(`ERROR deliver · ${contact.name}\n${e?.message ?? e}`);
+      }
     }
     const names = [];
     for (const [jid, due] of Object.entries(store.getPending())) {
@@ -520,22 +535,28 @@ export function createBridge({
       run.finish({ result: raw, decision: out, outcome: 'superseded' });
       return;
     }
+    // A work run will answer this batch: the reply run's ack would be a second message repeating it. act() holds it instead.
+    const delegated = investigations.willWork({ jid, contact, handoff: out.handoff });
     let outcome;
     try {
-      outcome = await act(jid, contact, out, run, { label, teamSpoke: () => (spoke.get(jid) ?? 0) !== spoke0 });
+      outcome = await act(jid, contact, out, run, { label, teamSpoke: () => (spoke.get(jid) ?? 0) !== spoke0, delegated });
     } catch (e) {
       run.fail(e);
       throw e;
     }
     run.finish({ result: raw, decision: out, outcome });
-    feedbackOf(jid).draft({ runId: run.id, jid, contact, out, outcome, transcript });
-    investigations.maybeStart({ jid, contact, handoff: out.handoff, health: results, topics: recalled });
+    // A held ack is not the agent staying silent: feedback.js would pair it as `missed`.
+    if (!delegated) feedbackOf(jid).draft({ runId: run.id, jid, contact, out, outcome, transcript });
+    // Another work run took the chat meanwhile (a reply run, an /investigar retry): it does not own this batch.
+    if (!investigations.maybeStart({ jid, contact, handoff: out.handoff, health: results, topics: recalled }) && delegated) await releaseHeld(jid, contact);
   }
 
   // What happens to a parsed reply; resolves its run-log outcome.
   // label: the contact name, or for a group its name + who triggered; teamSpoke: someone outside respondTo wrote meanwhile.
-  async function act(jid, contact, out, run, { label = contact.name, teamSpoke = () => false } = {}) {
+  // delegated: a work run answers this batch; the final bubbles (after any APPROVE fallback) are held for it (releaseHeld).
+  async function act(jid, contact, out, run, { label = contact.name, teamSpoke = () => false, delegated = false } = {}) {
     let { bubbles, handoff } = out;
+    const shown = delegated ? { ...out, bubbles: [] } : out;
     const { implement, approve } = out;
     // Nothing to say = the agent judged it needs no answer (group or 1:1): no draft, no message.
     if (!bubbles.length && !handoff && !implement && !approve) {
@@ -561,8 +582,9 @@ export function createBridge({
     }
 
     if (shadowFor(jid)) {
-      await say(fmtDraft('sombra', jid, { ...contact, name: label }, out));
-      if (handoffEvent(handoff, bubbles)) remember(jid, fmtHandoffEvent(handoff, bubbles, true));
+      if (delegated && bubbles.length) store.setHeld(jid, bubbles);
+      await say(fmtDraft('sombra', jid, { ...contact, name: label }, shown));
+      if (handoffEvent(handoff, shown.bubbles)) remember(jid, fmtHandoffEvent(handoff, shown.bubbles, true));
       if (implement && contact.canTriggerImplementation) remember(jid, `implementación pendiente: ${implement.summary}`);
       if (approve) {
         const refused = veto ?? actions.precheck(contact, approve);
@@ -573,7 +595,7 @@ export function createBridge({
 
     // Re-check: the agent run takes minutes; the owner may have paused or written meanwhile, or hours may have closed.
     if (store.getState().paused || ownerActive(jid) || teamSpoke()) {
-      await say(fmtDraft('descartado', jid, { ...contact, name: label }, out));
+      await say(fmtDraft('descartado', jid, { ...contact, name: label }, shown));
       return 'discarded';
     }
     if (!inHours(jid)) {
@@ -600,6 +622,10 @@ export function createBridge({
         store.addHandoff(jid, { type: 'approval', blocking: true, summary, at: clock.now().getTime(), shadow: false });
         notify({ title: 'wha-me: necesitas intervenir', message: `${contact.name}: ${summary}`, key: `handoff:${jid}:approval:${summary}` });
       }
+    }
+    if (delegated && bubbles.length) {
+      store.setHeld(jid, bubbles);
+      bubbles = [];
     }
     if (bubbles.length && !(await sendBubbles(jid, bubbles))) return 'blocked'; // secret guard: nothing sent
     if (handoff) await say(fmtHandoff(jid, contact, handoff));
@@ -641,12 +667,18 @@ export function createBridge({
       }
     }
     try {
+      // A delivered REPLY replaces the held ack; an empty REPLY releases it.
+      if (!bubbles.length) await say(`TRABAJO ${n} · ${contact.name}: terminó sin respuesta para el contacto${(await releaseHeld(jid, contact)) ? '; le mandé el acuse pendiente' : ''}`);
       if (shadow) {
+        if (bubbles.length) store.clearHeld(jid);
         if (bubbles.length || handoff) await say(fmtDraft('sombra', jid, contact, { bubbles, handoff, implement: null }));
       } else {
         await deliver(jid, contact, bubbles);
         if (handoff) await say(fmtHandoff(jid, contact, handoff));
       }
+    } catch (e) {
+      await say(`ERROR deliver · ${contact.name} (trabajo ${n})\n${e.message}`);
+      throw e;
     } finally {
       for (const u of unsaved) await say(u);
       for (const b of out.badProposals ?? []) await say(`PROPUESTA inválida · ${contact.name}: ${b.error}; se descartó, no se ejecuta.\n${b.raw}`);
@@ -764,9 +796,11 @@ export function createBridge({
     }
   }
 
-  // false = blocked by the secret guard (nothing sent).
+  // false = blocked by the secret guard or a canceled fallback (nothing sent).
   // The first bubble quotes the latest triggering group message, if any.
-  async function sendBubbles(jid, bubbles) {
+  async function sendBubbles(jid, bubbles, held) {
+    const canceled = () => held && store.getHeld(jid) !== held;
+    if (canceled()) return false;
     if (bubbles.some(leaks)) {
       await say(`${SECRET_ALERT}\nTo: ${contactOf(jid)?.name ?? jid}`);
       return false;
@@ -776,12 +810,17 @@ export function createBridge({
     let quoted = triggers.get(jid);
     triggers.delete(jid);
     if (keys?.length) await wa.markRead(keys);
+    let first = true;
     for (const text of bubbles) {
       for (let left = core.typingMs(text); left > 0; left -= COMPOSING_REFRESH_MS) {
         await wa.sendPresence(jid, 'composing');
         await clock.sleep(Math.min(left, COMPOSING_REFRESH_MS));
       }
+      if (first && canceled()) return false;
+      const ack = first ? store.getHeld(jid) : null;
       const id = await (quoted ? wa.sendText(jid, text, { quoted }) : wa.sendText(jid, text));
+      if (ack && store.getHeld(jid) === ack) store.clearHeld(jid);
+      first = false;
       quoted = null;
       store.addSentId(id);
       append(jid, { author: OWNER, bot: true, text, at: clock.now().getTime() }); // the agent's words, not the owner's
@@ -822,7 +861,9 @@ export function createBridge({
     if (keys?.length) await wa.markRead(keys);
     for (const [entry, send] of sends) {
       store.setLastManualFromMeAt(jid, clock.now().getTime()); // set before sending: a run in flight is discarded
+      const ack = store.getHeld(jid);
       const id = await send();
+      if (ack && store.getHeld(jid) === ack) store.clearHeld(jid);
       const at = clock.now().getTime();
       store.addSentId(id);
       append(jid, { author: OWNER, ...entry, at });
@@ -903,20 +944,37 @@ export function createBridge({
     if (ok) await deliver(job.jid, contact, bubbles);
   }
 
+  // The stored entry's identity lets a deferred release detect cancellation or replacement.
+  // Returns true only when the acknowledgement is sent now.
+  async function releaseHeld(jid, contact, held = store.getHeld(jid)) {
+    if (!held || store.getHeld(jid) !== held || releasingHeld.has(held)) return false;
+    releasingHeld.add(held);
+    try {
+      return await deliver(jid, contact, held.bubbles, [], held);
+    } finally {
+      releasingHeld.delete(held);
+    }
+  }
+
   // files: an execution's outbox files ({ path, name, mimetype }), sent after the bubbles (none if those were blocked).
-  async function deliver(jid, contact, bubbles, files = []) {
-    if (!bubbles?.length && !files.length) return;
+  async function deliver(jid, contact, bubbles, files = [], held) {
+    if (!bubbles?.length && !files.length) return false;
     const st = store.getState();
     // Held for the owner to send themselves; ownerActive = they are handling the chat right now.
-    if (shadowFor(jid) || st.paused || ownerActive(jid)) {
-      return say([`[no enviado · ${via(jid)}] → ${contact.name}:`, ...bubbles, ...(files.length ? [`Archivos: ${files.map((f) => f.path).join(', ')}`] : [])].join('\n\n'));
+    const shadow = shadowFor(jid);
+    if (shadow || st.paused || ownerActive(jid)) {
+      if (shadow && held) store.clearHeld(jid);
+      await say([`[no enviado · ${via(jid)}] → ${contact.name}:`, ...bubbles, ...(files.length ? [`Archivos: ${files.map((f) => f.path).join(', ')}`] : [])].join('\n\n'));
+      return false;
     }
     if (!inHours(jid)) {
-      clock.setTimer(() => deliver(jid, contact, bubbles, files).catch((e) => say(`ERROR deliver · ${contact.name}\n${e.message}`)), msUntilOpening());
-      return;
+      clock.setTimer(() => (held ? releaseHeld(jid, contact, held) : deliver(jid, contact, bubbles, files))
+        .catch((e) => say(`ERROR deliver · ${contact.name}\n${e.message}`)), msUntilOpening());
+      return false;
     }
-    if (!(await sendBubbles(jid, bubbles))) return;
+    if (!(await sendBubbles(jid, bubbles, held))) return false;
     for (const f of files) await sendFile(jid, contact, f);
+    return true;
   }
 
   return { handleMessage, processQueue, restorePending, sendManual, sendManualSticker, askContact, say, catchUpArchive, simActive: () => sim.active(),

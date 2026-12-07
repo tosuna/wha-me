@@ -2576,12 +2576,13 @@ test('work run: shadow -> its REPLY is a [sombra] draft, nothing reaches the con
   assert.equal(s.toSelf()[2], '[sombra · WA] → Bea:\n\nya revisé: el registro 12 sigue abierto\n\nte preparo el cierre');
   assert.equal(s.toSelf()[3], PROPUESTA_1('[sombra] '));
   assert.deepEqual(s.toContact(BEA), []);
+  assert.equal(s.store.getHeld(BEA), undefined);
 });
 
 test('work run: a live contact gets its REPLY sent; the handoff is stored; a PROPOSE becomes a persisted pending proposal', async () => {
   const s = working({ contacts: AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c)), work: { ...WORK_OUT, handoff: { type: 'follow-up', blocking: true, fields: { summary: 'confirmar fecha' } } } });
   await triggered(s);
-  assert.deepEqual(s.toContact(BEA), ['va, lo reviso', 'ya revisé: el registro 12 sigue abierto', 'te preparo el cierre']);
+  assert.deepEqual(s.toContact(BEA), ['ya revisé: el registro 12 sigue abierto', 'te preparo el cierre']);
   assert.equal(s.toSelf().at(-1), PROPUESTA_1());
   assert.ok(s.toSelf().some((m) => m.startsWith('HANDOFF · WA · Bea\ntype: follow-up')));
   assert.ok(s.store.getHandoffs(BEA).some((h) => h.type === 'follow-up' && h.blocking));
@@ -2591,11 +2592,197 @@ test('work run: a live contact gets its REPLY sent; the handoff is stored; a PRO
   assert.deepEqual({ ...p, createdAt: typeof p.createdAt }, { id: 1, jid: BEA, contact: 'Bea', ...PROP, status: 'pending', createdAt: 'number', shadow: false });
 });
 
-// The reply run already greeted: a work run reading the pre-reply transcript greets again ("Buen dia" twice in two minutes).
-test('work run: sees the bubbles the reply run just sent, not the transcript from before them', async () => {
-  const s = working({ contacts: AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c)) });
+// A work run reading a snapshot answers what was already said; it reads the chat as it is at each launch, retries included.
+test('work run: a retry sees what was written in the chat after the first try', async () => {
+  let fail = true;
+  const s = working({ work: () => { if (fail) { fail = false; return Promise.reject(new Error('timeout')); } return WORK_OUT; } });
   await triggered(s);
-  assert.deepEqual(s.calls.work[0].transcript.map((e) => e.text), ['no carga', 'va, lo reviso']);
+  await s.msg(BEA, 'ya lo cerré yo', { fromMe: true });
+  await self(s, '/investigar 1');
+  await settle();
+  assert.deepEqual(s.calls.work[1].transcript.map((e) => e.text), ['no carga', 'ya lo cerré yo']);
+});
+
+// The reply run's ack and the work run's REPLY were two messages for one batch, the second repeating the first.
+test('work run: shadow -> the reply run drafts no ack, only its handoff; the work run answers', async () => {
+  const s = working();
+  await triggered(s);
+  assert.ok(!s.toSelf()[0].includes('va, lo reviso'), s.toSelf()[0]);
+  assert.ok(s.toSelf()[0].includes('cerrar el registro 12'), s.toSelf()[0]);
+});
+
+test('work run: while one already runs for the chat, the reply run answers the new messages itself', async () => {
+  const s = working({ contacts: AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c)), work: () => new Promise(() => {}) });
+  await triggered(s);
+  await triggered(s, 'sigue');
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso']);
+});
+
+// The reply run's ack is held, not dropped: it goes out whenever the work run will not answer.
+const LIVE_AUTO = AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c));
+
+test('work run: an APPROVE vetoed by a blocking handoff does not bring the ack back; only the work run answers', async () => {
+  const s = setup({
+    contacts: [autoContact({ autonomous: true })], state: { shadow: false }, actions: fakeActions(), work: WORK_OUT,
+    reply: { bubbles: ['ya quedo aprobada'], handoff: { type: 'bug', blocking: true, fields: { summary: 'no carga' }, raw: '' }, implement: null, approve: { folios: ['X-26'] } },
+  });
+  await s.msg(AUTO, 'no carga la X-26');
+  await s.advance(DELAY);
+  await settle();
+  assert.deepEqual(s.toContact(AUTO), ['ya revisé: el registro 12 sigue abierto', 'te preparo el cierre']);
+});
+
+test('work run: a reply run whose ack is held records no feedback draft (it would read as the agent staying silent)', async () => {
+  const feedback = fakeFeedback();
+  const s = working({ feedback });
+  await triggered(s);
+  assert.equal(s.calls.work.length, 1);
+  assert.ok(!feedback.calls.some((c) => c[0] === 'draft'), JSON.stringify(feedback.calls));
+});
+
+test('work run: the chat\'s slot taken while the reply run acts (an /investigar retry) -> the held ack is sent', async () => {
+  let n = 0;
+  let arm = false;
+  const s = working({
+    contacts: LIVE_AUTO,
+    work: () => (++n === 1 ? Promise.reject(new Error('timeout')) : new Promise(() => {})),
+    wa: { sendText: async (jid, text) => { if (arm && jid === SELF && text.startsWith('HANDOFF')) { arm = false; await self(s, '/investigar 1'); } s.log.push(['send', jid, text]); return `B${s.log.length}`; } },
+  });
+  await triggered(s);
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso'], 'the failed first run released its ack');
+  arm = true;
+  await triggered(s, 'sigue');
+  assert.equal(s.calls.work.length, 2, 'only the retry runs');
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso', 'va, lo reviso']);
+});
+
+test('work run: an empty REPLY sends the held ack and tells the owner', async () => {
+  const s = working({ contacts: LIVE_AUTO, work: { ...WORK_OUT, bubbles: [] } });
+  await triggered(s);
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso']);
+  assert.ok(s.toSelf().includes('TRABAJO 1 · Bea: terminó sin respuesta para el contacto; le mandé el acuse pendiente'), s.toSelf().join('\n---\n'));
+});
+
+test('work run: a failed run sends the held ack', async () => {
+  const s = working({ contacts: LIVE_AUTO, work: () => Promise.reject(new Error('timeout')) });
+  await triggered(s);
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso']);
+});
+
+test('work run: a delivery error of its REPLY reaches the owner', async () => {
+  const s = working({
+    contacts: LIVE_AUTO,
+    wa: { sendText: async (jid, text) => { if (text.startsWith('ya revisé')) throw new Error('socket cerrado'); s.log.push(['send', jid, text]); return 'B0'; } },
+  });
+  await triggered(s);
+  assert.ok(s.toSelf().some((m) => m.startsWith('ERROR deliver · Bea') && m.includes('socket cerrado')), s.toSelf().join('\n---\n'));
+  const restarted = setup({ dir: s.dir, contacts: LIVE_AUTO });
+  await restarted.bridge.restorePending();
+  assert.deepEqual(restarted.toContact(BEA), ACTION_REPLY.bubbles);
+});
+
+for (const [failure, work, notice] of [
+  ['timeout', () => Promise.reject(new Error('timeout')), /TRABAJO 1 falló.*timeout.*\/investigar 1/],
+  ['credentials', { ...WORK_OUT, handoff: { type: 'credentials', fields: { evidence: 'CREDENCIAL_VENCIDA: ExpiredToken' } } }, /TRABAJO en espera.*ExpiredToken.*\/investigar 1/],
+]) {
+  test(`work run: ${failure} notice survives a rejected fallback send`, async () => {
+    const s = working({
+      contacts: LIVE_AUTO, work,
+      wa: { sendText: async (jid, text) => {
+        if (jid === BEA) throw new Error('socket cerrado');
+        s.log.push(['send', jid, text]);
+        return `B${s.log.length}`;
+      } },
+    });
+    await triggered(s);
+    assert.ok(s.toSelf().some((m) => notice.test(m)), s.toSelf().join('\n'));
+    assert.ok(s.logs.some((m) => m.includes('socket cerrado')));
+    assert.deepEqual(s.store.getHeld(BEA)?.bubbles, ACTION_REPLY.bubbles);
+  });
+}
+
+test('restorePending: keeps an unsent fallback, skips replay after a partial send, and restores other chats', async () => {
+  const s = setup({
+    state: { shadow: false },
+    wa: { sendText: async (jid, text) => {
+      if (text === 'primer intento' || text === 'segunda burbuja') throw new Error('socket cerrado');
+      s.log.push(['send', jid, text]);
+      return `B${s.log.length}`;
+    } },
+  });
+  s.store.setHeld(BEA, ['primer intento']);
+  s.store.setHeld(DALIA, ['primera burbuja', 'segunda burbuja']);
+  s.store.setHeld(INIGO, ['otro chat']);
+  s.store.setPending(INIGO, s.now());
+  await s.bridge.restorePending();
+  assert.deepEqual(s.toContact(INIGO), ['otro chat']);
+  assert.ok(s.toSelf().includes('restored pending replies: Íñigo Muestra'));
+  assert.ok(s.toSelf().some((m) => m.startsWith('ERROR deliver · Bea')));
+  assert.ok(s.toSelf().some((m) => m.startsWith('ERROR deliver · Dalia')));
+  const restarted = setup({ dir: s.dir, state: { shadow: false } });
+  await restarted.bridge.restorePending();
+  assert.deepEqual(restarted.toContact(BEA), ['primer intento']);
+  assert.deepEqual(s.toContact(DALIA), ['primera burbuja']);
+  assert.deepEqual(restarted.toContact(DALIA), []);
+  assert.deepEqual(restarted.toContact(INIGO), []);
+});
+
+for (const answer of ['phone', 'portal', 'bridge', 'restart', 'no answer']) {
+  test(`deferred fallback: ${answer} before opening`, async () => {
+    let open = false;
+    const s = setup({ state: { shadow: false }, core: { isWithinHours: () => open } });
+    s.store.setHeld(BEA, ['acuse']);
+    await s.bridge.restorePending();
+    assert.deepEqual(s.toContact(BEA), []);
+    if (answer === 'restart') {
+      const restarted = setup({ dir: s.dir, state: { shadow: false } });
+      await restarted.bridge.restorePending();
+      assert.deepEqual(restarted.toContact(BEA), ['acuse']);
+      return;
+    }
+    open = true;
+    if (answer === 'phone') await s.msg(BEA, 'ya respondí', { fromMe: true });
+    if (answer === 'portal') await s.bridge.sendManual(BEA, ['ya respondí']);
+    if (answer === 'bridge') {
+      await s.msg(BEA, 'otra pregunta');
+      await s.advance(DELAY);
+    }
+    // The phone/portal owner is no longer active when office hours open.
+    await s.advance(3_600_000 + DELAY);
+    assert.equal(s.toContact(BEA).includes('acuse'), answer === 'no answer');
+    assert.equal(s.store.getHeld(BEA), undefined);
+  });
+}
+
+test('restorePending: shadow shows the fallback to the owner and clears it without sending', async () => {
+  const s = setup();
+  s.store.setHeld(BEA, ['acuse']);
+  await s.bridge.restorePending();
+  assert.deepEqual(s.toContact(BEA), []);
+  assert.ok(s.toSelf().some((m) => m.startsWith('[no enviado') && m.endsWith('acuse')));
+  assert.equal(s.store.getHeld(BEA), undefined);
+});
+
+test('work run: a restart mid-run sends the held ack and tells the owner', async () => {
+  const s = working({ contacts: LIVE_AUTO, work: () => new Promise(() => {}) });
+  await triggered(s);
+  assert.deepEqual(s.toContact(BEA), []);
+  s.timers.clear();
+  await s.make().restorePending();
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso']);
+  assert.ok(s.toSelf().includes('TRABAJO interrumpido por un reinicio · Bea: le mando el acuse pendiente'), s.toSelf().join('\n---\n'));
+});
+
+test('work run: the owner writing in the chat drops the held ack; a failed run then sends nothing', async () => {
+  let fail;
+  const s = working({ contacts: LIVE_AUTO, work: () => new Promise((_, reject) => { fail = reject; }) });
+  await triggered(s);
+  await s.msg(BEA, 'yo lo veo', { fromMe: true });
+  assert.equal(s.store.getHeld(BEA), undefined);
+  fail(new Error('timeout'));
+  await settle();
+  assert.deepEqual(s.toContact(BEA), []);
+  assert.ok(!s.toSelf().some((m) => m.includes('va, lo reviso')), s.toSelf().join('\n---\n'));
 });
 
 test('work run: a failed send to the contact still leaves the proposal persisted and posted to the owner', async () => {
@@ -2613,7 +2800,7 @@ test('work run: a proposal that cannot be saved is reported; the others are stil
   const add = s.store.addProposal;
   s.store.addProposal = (p) => { if (p.what === 'borrar todo') throw new Error('disco lleno'); return add(p); };
   await triggered(s);
-  assert.deepEqual(s.toContact(BEA), ['va, lo reviso', 'ya revisé: el registro 12 sigue abierto', 'te preparo el cierre']);
+  assert.deepEqual(s.toContact(BEA), ['ya revisé: el registro 12 sigue abierto', 'te preparo el cierre']);
   assert.deepEqual(s.store.getProposals().map((p) => p.what), [PROP.what]);
   assert.ok(s.toSelf().includes(PROPUESTA_1()), s.toSelf().join('\n---\n'));
   assert.ok(s.toSelf().includes('PROPUESTA no guardada · Bea: no pude guardar la propuesta "borrar todo": disco lleno'), s.toSelf().join('\n---\n'));
