@@ -563,14 +563,9 @@ export function createBridge({
       return;
     }
     // Its messages got answered while it ran (a work run's REPLY): that answer stands. The mark only dedups what reaches the
-    // contact: an APPROVE, IMPLEMENT or petición still goes through act()'s checks, with no bubbles at all (a failed APPROVE's
-    // canned ack would repeat that answer too; the owner still gets the notes and the handoff). No work run, no feedback.
+    // contact: everything else (handoffs and their alerts, petición, APPROVE, IMPLEMENT) still goes through act()'s checks,
+    // quiet: no bubbles at all (a failed APPROVE's canned ack would repeat that answer too). No work run, no feedback.
     if (!note && covers <= store.getAnswered(jid)) {
-      if (!out.approve && !out.implement && out.handoff?.type !== 'feature-request') {
-        log(`[${label}] ya contestado mientras corría`);
-        run.finish({ result: raw, decision: out, outcome: 'answered' });
-        return;
-      }
       log(`[${label}] ya contestado mientras corría: solo sus acciones`);
       let outcome;
       try {
@@ -602,7 +597,7 @@ export function createBridge({
   // What happens to a parsed reply; resolves its run-log outcome.
   // label: the contact name, or for a group its name + who triggered; teamSpoke: someone outside respondTo wrote meanwhile.
   // delegated: a work run answers this batch; the final bubbles (after any APPROVE fallback) are held for it (releaseHeld).
-  // covers: the newest message the answer covers (lastAskSeq), marked answered once it reaches the contact.
+  // covers: the newest message the answer covers (lastAskSeq), marked answered once all of it reached the contact.
   // quiet: its batch is answered already; actions only, nothing reaches the contact (not even a canned ack).
   async function act(jid, contact, out, run, { label = contact.name, teamSpoke = () => false, delegated = false, covers, quiet = false } = {}) {
     let { bubbles, handoff } = out;
@@ -611,7 +606,7 @@ export function createBridge({
     // Nothing to say = the agent judged it needs no answer (group or 1:1): no draft, no message.
     if (!bubbles.length && !handoff && !implement && !approve) {
       log(`[${contact.name}] silencio: nada que responder`);
-      return 'silent';
+      return quiet ? 'answered' : 'silent';
     }
     // The agent's own blocking judgment (e.g. an incident) always vetoes an APPROVE in the same run.
     const veto = approve && handoff?.blocking ? `el agente marcó el caso como bloqueante (${handoff.type})` : null;
@@ -641,7 +636,8 @@ export function createBridge({
       await say(fmtDraft('descartado', jid, { ...contact, name: label }, shown));
       return 'discarded';
     }
-    if (!inHours(jid)) {
+    // Hours keep the agent from writing to contacts late; quiet writes nothing, and a deferred replay would skip it as answered.
+    if (!quiet && !inHours(jid)) {
       defer(jid);
       return 'deferred';
     }
@@ -671,7 +667,7 @@ export function createBridge({
       store.setHeld(jid, bubbles, clock.now().getTime());
       bubbles = [];
     }
-    if (bubbles.length && !(await sendBubbles(jid, bubbles, undefined, covers))) return 'blocked'; // secret guard: nothing sent
+    if (bubbles.length && !(await sendBubbles(jid, bubbles))) return 'blocked'; // secret guard: nothing sent
     if (handoff) await say(fmtHandoff(jid, contact, handoff));
     if (handoffEvent(handoff, bubbles)) remember(jid, fmtHandoffEvent(handoff, bubbles));
     if (implement) {
@@ -681,6 +677,8 @@ export function createBridge({
       }
       else await say(`HANDOFF · ${via(jid)} · ${contact.name} (cannot trigger implementation)\n${fmtImplement(implement)}`);
     }
+    // Marked once the whole answer is out and handled: a restart before this replays the reply (it may repeat text).
+    if (bubbles.length) store.setAnswered(jid, covers);
     return bubbles.length ? 'sent' : 'no_reply';
   }
 
@@ -850,7 +848,7 @@ export function createBridge({
 
   // false = blocked by the secret guard or a canceled fallback (nothing sent).
   // The first bubble quotes the latest triggering group message, if any.
-  async function sendBubbles(jid, bubbles, held, covers) {
+  async function sendBubbles(jid, bubbles, held) {
     const canceled = () => held && store.getHeld(jid) !== held;
     if (canceled()) return false;
     if (bubbles.some(leaks)) {
@@ -872,7 +870,6 @@ export function createBridge({
       const ack = first ? store.getHeld(jid) : null; // the contact got an answer: that held ack would repeat it
       const id = await (quoted ? wa.sendText(jid, text, { quoted }) : wa.sendText(jid, text));
       if (ack) store.clearHeld(jid, ack);
-      if (first && covers) store.setAnswered(jid, covers);
       first = false;
       quoted = null;
       store.addSentId(id);
@@ -1038,8 +1035,9 @@ export function createBridge({
         .catch((e) => say(`ERROR deliver · ${contact.name}\n${e.message}`)), msUntilOpening());
       return 'deferred';
     }
-    if (!(await sendBubbles(jid, bubbles, held, covers))) return held && store.getHeld(jid) !== held ? 'canceled' : 'blocked';
+    if (!(await sendBubbles(jid, bubbles, held))) return held && store.getHeld(jid) !== held ? 'canceled' : 'blocked';
     for (const f of files) await sendFile(jid, contact, f);
+    store.setAnswered(jid, covers); // once all of it went out (a work run's REPLY; nothing to mark otherwise)
     return 'sent';
   }
 

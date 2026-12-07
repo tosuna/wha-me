@@ -2981,6 +2981,43 @@ test('answered mark: bubbles alone answered meanwhile are skipped', async () => 
   assert.equal(runLog.runs[0].finished.outcome, 'answered');
 });
 
+test('answered mark: a blocking handoff answered meanwhile still alerts the owner; nothing reaches the contact', async () => {
+  const s = answeredMidRun({ contacts: [autoContact()], state: { shadow: false }, reply: { bubbles: ['ya lo veo'], handoff: { type: 'bug', blocking: true, fields: { summary: 'no carga el login' }, raw: '' }, implement: null } }, AUTO);
+  await s.msg(AUTO, 'no carga el login');
+  await s.advance(DELAY);
+  assert.equal(s.store.getHandoffs(AUTO)[0]?.type, 'bug');
+  assert.ok(s.alerts.some((a) => /no carga el login/.test(a.message)), JSON.stringify(s.alerts));
+  assert.ok(s.toSelf().some((m) => m.startsWith('HANDOFF') && m.includes('no carga el login')), s.toSelf().join('\n---\n'));
+  assert.deepEqual(s.toContact(AUTO), []);
+});
+
+// Hours keep the agent from writing to contacts late; an answered batch writes nothing, so its actions do not wait.
+test('answered mark: an APPROVE answered meanwhile runs even if hours closed during the run', async () => {
+  const actions = fakeActions();
+  let open = true;
+  let s;
+  s = setup({ contacts: [autoContact()], state: { shadow: false }, actions, core: { isWithinHours: () => open }, reply: () => { s.store.setAnswered(AUTO, 1e9); open = false; return APPROVE_OUT; } });
+  await s.msg(AUTO, 'es la X-26');
+  await s.advance(DELAY);
+  assert.deepEqual(actions.calls.map((c) => c.approve), [{ folios: ['X-26'] }]);
+  assert.deepEqual(s.toContact(AUTO), []);
+});
+
+// The mark is written once the whole answer went out: a restart mid-delivery replays the reply (it may repeat text).
+test('answered mark: a restart after the first bubble, before the rest, replays the pending reply', async () => {
+  let s;
+  s = setup({ state: { shadow: false }, reply: { bubbles: ['uno', 'dos'], handoff: null, implement: null },
+    wa: { sendText: async (jid, text) => { if (text === 'dos') return new Promise(() => {}); s.log.push(['send', jid, text]); return 'B1'; } } });
+  await s.msg(BEA, 'hola');
+  void s.advance(DELAY);
+  await settle();
+  assert.deepEqual(s.toContact(BEA), ['uno']);
+  const restarted = setup({ dir: s.dir, state: { shadow: false } });
+  await restarted.bridge.restorePending();
+  await restarted.advance(10 * DELAY);
+  assert.equal(restarted.calls.reply.length, 1);
+});
+
 // Peticiones come from act(); a batch a work run answered skips its reply run, so the work run's own handoff registers it.
 test('work run: a feature-request handoff of its own registers the petición; one already registered merges, never a second', async () => {
   const requests = createRequests({ profile: PROFILE, file: ':memory:' });
