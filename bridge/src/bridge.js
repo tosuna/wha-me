@@ -203,7 +203,7 @@ export function createBridge({
   });
   const investigations = createInvestigations({
     agent, parse: (text, opts) => core.parseAgentOutput(text, { idPattern: actions.idPattern, ...opts }), say, notify, trace, runLog,
-    send: (jid, bubbles) => sendBubbles(jid, bubbles), paused: () => !!store.getState().paused, hasInfra, preflight, log, onWork: (i, out, run) => workDone(i, out, run),
+    send: (jid, bubbles) => sendBubbles(jid, bubbles), paused: () => !!store.getState().paused, hasInfra, transcriptOf: (jid) => store.getTranscript(jid), preflight, log, onWork: (i, out, run) => workDone(i, out, run),
   });
   const contactOf = (jid) => core.lookupContact(contacts, jid);
   const memoryChatOf = (jid) => (contactOf(jid) ? null : core.lookupContact(memoryChats.list(), jid)); // contacts.json wins
@@ -529,7 +529,7 @@ export function createBridge({
     }
     run.finish({ result: raw, decision: out, outcome });
     feedbackOf(jid).draft({ runId: run.id, jid, contact, out, outcome, transcript });
-    investigations.maybeStart({ jid, contact, handoff: out.handoff, transcript, health: results, topics: recalled });
+    investigations.maybeStart({ jid, contact, handoff: out.handoff, health: results, topics: recalled });
   }
 
   // What happens to a parsed reply; resolves its run-log outcome.
