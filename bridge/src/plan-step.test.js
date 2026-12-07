@@ -25,7 +25,7 @@ const YAML = `projects:
     package_manager: npm
 `;
 const projects = readProjects(YAML);
-const HEADINGS = ['## Project', '## Goal', '## Files', '## Acceptance criteria', '## Verify command', '## Context hints', '## Out of scope', '## Read budget'];
+const HEADINGS = ['## Project', '## Goal', '## Files', '## Acceptance criteria', '## Verify command', '## Context hints', '## Out of scope'];
 const spec = (project, { skip, rule = true } = {}) => HEADINGS.filter((h) => h !== skip).map((h) => (h === '## Project'
   ? `${h}\n${project} @ (lo pone el bridge)`
   : h === '## Context hints' ? `${h}\n- Tenant demo.\n${rule ? `- Bash: ${BASH_RULE}.` : ''}` : `${h}\n- algo`)).join('\n\n');
@@ -59,6 +59,11 @@ test('validatePlan: a question wins, blocks may be empty', () => {
   assert.equal(got.question, '¿Aplica a todas las secretarías?');
 });
 
+test('validatePlan: a spec without "## Read budget" is accepted (the agent is never told a read limit)', () => {
+  assert.ok(!PLAN.blocks[0].spec.includes('## Read budget'));
+  assert.equal(validatePlan(answer(PLAN), projects, PIPELINE).blocks.length, 2);
+});
+
 test('validatePlan: refusals, each with its reason', () => {
   refuse(undefined, /no trae el plan estructurado/);
   refuse([], /no trae el plan estructurado/);
@@ -72,7 +77,7 @@ test('validatePlan: refusals, each with its reason', () => {
   refuse(withBlocks([{ ...PLAN.blocks[0], depends_on: ['fantasma'] }]), /comentarios-api depende de un bloque que no existe: fantasma/);
   refuse(withBlocks([{ ...PLAN.blocks[0], depends_on: ['comentarios-ui'] }, PLAN.blocks[1]]), /dependencias en ciclo/);
   refuse(withBlocks([{ ...PLAN.blocks[0], depends_on: ['comentarios-api'] }]), /dependencias en ciclo/);
-  refuse(withBlocks([{ ...PLAN.blocks[0], spec: spec('acme-api', { skip: '## Read budget' }) }]), /a la spec de comentarios-api le falta «## Read budget»/);
+  refuse(withBlocks([{ ...PLAN.blocks[0], spec: spec('acme-api', { skip: '## Out of scope' }) }]), /a la spec de comentarios-api le falta «## Out of scope»/);
   refuse(withBlocks([{ ...PLAN.blocks[0], spec: spec('acme-api', { rule: false }) }]), /la spec de comentarios-api no trae la regla obligatoria/);
   refuse(withBlocks([{ ...PLAN.blocks[0], goal: '' }]), /bloque comentarios-api sin goal/);
 });

@@ -496,7 +496,7 @@ export function createAgent({
   }
 
   const WORK_RULES = (infra) => [
-    'Mode: WORK RUN. You have up to 20 minutes to find the context you need to resolve the contact\'s request: the transcript, the topic',
+    'Mode: WORK RUN. Find the context you need to resolve the contact\'s request: the transcript, the topic',
     `memory, this chat's documents, the code and the database${infra ? ' and the production infrastructure (infra MCP: prod_status, nginx_summary, pm2_errors, waf_blocks)' : ''}.`,
     'Your REPLY is sent to the contact: answer from verified facts only and say what you checked. Never state as fact something you could not verify.',
     'You are READ-ONLY: you must NEVER create, modify, delete or send any file or data, nor run anything with an effect.',
@@ -531,7 +531,7 @@ export function createAgent({
         stripTags(JSON.stringify({ type: handoff.type, summary: f.summary, evidence: f.evidence, next: f.next })),
         '</handoff>',
         ...(work ? WORK_RULES(!!tenant.infra) : [
-          'You are in investigation mode with up to 20 minutes: check the code, the DB and the production infrastructure (infra MCP: prod_status,',
+          'You are in investigation mode: check the code, the DB and the production infrastructure (infra MCP: prod_status,',
           'nginx_summary, pm2_errors, waf_blocks) to answer the contact\'s question. The REPLY you write is a DRAFT the owner approves before it is sent.',
           'Never state as fact something you could not verify: say what you checked. Put the evidence (what you ran and what it showed, with',
           `times in the contact's local time (${profile.timezone}) and in UTC) in the HANDOFF evidence field.`,

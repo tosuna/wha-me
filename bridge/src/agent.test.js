@@ -819,7 +819,8 @@ test('runInvestigation: reply run prompt + delimited handoff block + investigati
   assert.ok(prompt.startsWith('Mode: reply run.'));
   assert.ok(prompt.includes('<transcript>'));
   assert.match(prompt, /<handoff>\n\{"type":"bug","summary":"no carga  el boton","evidence":"captura","next":"revisar logs"\}\n<\/handoff>/);
-  assert.match(prompt, /investigation mode with up to 20 minutes/);
+  assert.match(prompt, /You are in investigation mode: check the code/);
+  assert.doesNotMatch(prompt, /\d+ minutes/, 'the agent is never told its time limit');
   assert.match(prompt, /DRAFT/);
   assert.match(prompt, /CREDENCIAL_VENCIDA:/);
   const servers = mcpServersOf(args);
@@ -862,13 +863,14 @@ async function workCall(knowledge = KNOWLEDGE, who = contact, extra = {}) {
   return { out, ...calls[0] };
 }
 
-test('runWork: read-only tools only (no Bash/Edit/Write), PROPOSE instructions, opus/high/20 min defaults; no infra without tenant infra', async () => {
+test('runWork: read-only tools only (no Bash/Edit/Write), PROPOSE instructions, opus/high defaults, no time limit in the prompt; no infra without tenant infra', async () => {
   const { out, args, opts } = await workCall();
   assert.equal(out.result, 'REPLY:\nhola');
   const [, prompt] = args;
   assert.ok(prompt.startsWith('Mode: reply run.'));
   assert.match(prompt, /<handoff>\n\{"type":"action"/);
-  assert.match(prompt, /Mode: WORK RUN/);
+  assert.match(prompt, /Mode: WORK RUN\. Find the context you need/);
+  assert.doesNotMatch(prompt, /\d+ minutes/, 'the agent is never told its time limit');
   assert.match(prompt, /READ-ONLY/);
   assert.match(prompt, /PROPOSE:/);
   assert.doesNotMatch(prompt, /DRAFT|CREDENCIAL_VENCIDA|infra MCP/);

@@ -15,7 +15,7 @@ import { example, other, foreignValues } from './profiles.fixture.js';
 const { profile, workspace, pipeline, knowledge } = example;
 const yamlOf = (repo) => `projects:\n  - id: ${repo}\n    path: ${repo}\n    package_manager: npm\n`;
 const YAML = yamlOf('web');
-const SPEC = ['## Project', '## Goal', '## Files', '## Acceptance criteria', '## Verify command', '## Context hints', '## Out of scope', '## Read budget',
+const SPEC = ['## Project', '## Goal', '## Files', '## Acceptance criteria', '## Verify command', '## Context hints', '## Out of scope',
   example.pipeline.playbook.specRule.check].join('\n');
 
 // One plan step run for config c on its first repo: the prompt and the git commands.
