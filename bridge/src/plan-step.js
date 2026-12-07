@@ -195,7 +195,7 @@ export function createPlanStep({
     return blocks;
   }
 
-  return async ({ request, budgetUsd, sessionId, resume, timeoutMs, signal, onEvent, say = async () => {} }) => {
+  return async ({ request, sessionId, resume, timeoutMs, signal, onEvent, say = async () => {} }) => {
     const projects = readProjects(projectsYaml());
     const stored = requests.detail(request.id);
     // A plan stored by an earlier attempt (crash or failure while preparing) is prepared again, not re-planned.
@@ -206,7 +206,7 @@ export function createPlanStep({
       if (!plan) {
         await prodCode.fresh();
         const t = await runStep({
-          prompt: planPrompt(request, stored.evidence, profile, workspace, pipeline), args: PLAN_ARGS, schema: planSchema(pipeline), settings, timeoutMs, budgetUsd, sessionId, resume, signal, onEvent,
+          prompt: planPrompt(request, stored.evidence, profile, workspace, pipeline), args: PLAN_ARGS, schema: planSchema(pipeline), settings, timeoutMs, sessionId, resume, signal, onEvent,
         });
         costUsd = Number(t.costUsd) || 0;
         result = t.result;

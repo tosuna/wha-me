@@ -647,19 +647,19 @@ async function stepCall(over = {}) {
   const keys = ['GH_TOKEN', 'GITHUB_TOKEN', 'NPM_TOKEN', 'AWS_SECRET_ACCESS_KEY'];
   for (const k of keys) process.env[k] = 'LEAK_ME';
   try {
-    const out = await createAgent({ profile: PROFILE, workspace: WORKSPACE, knowledge: KNOWLEDGE, spawn, readFile }).runStep({ prompt: 'plan it', timeoutMs: 1000, budgetUsd: 3.5, ...over });
+    const out = await createAgent({ profile: PROFILE, workspace: WORKSPACE, knowledge: KNOWLEDGE, spawn, readFile }).runStep({ prompt: 'plan it', timeoutMs: 1000, ...over });
     return { out, ...calls[0] };
   } finally {
     for (const k of keys) delete process.env[k];
   }
 }
 
-test('runStep: sandboxed like runJobSim, max budget, new session id, extra args appended, resolves the trace', async () => {
+test('runStep: sandboxed like runJobSim, no budget flag, new session id, extra args appended, resolves the trace', async () => {
   const signal = new AbortController().signal;
   const { out, args, opts } = await stepCall({ sessionId: 'aaaa-1', args: ['--agent', 'reviewer'], signal, cwd: '/tmp/wt' });
   assert.equal(out.result, 'done');
   assert.equal(args[1], 'plan it');
-  assert.deepEqual(after(args, '--max-budget-usd'), ['3.5']);
+  assert.ok(!args.includes('--max-budget-usd'), 'the agent never sees a budget');
   assert.deepEqual(after(args, '--session-id'), ['aaaa-1']);
   assert.ok(!args.includes('--resume'));
   assert.deepEqual(after(args, '--agent'), ['reviewer']);
@@ -720,7 +720,7 @@ test('runStep live events: subagent messages carry their parent Agent call (pare
     { type: 'result', is_error: false, result: 'RESULT: ok' },
   ].map((e) => JSON.stringify(e)).join('\n');
   const seen = [];
-  await createAgent({ profile: PROFILE, workspace: WORKSPACE, knowledge: KNOWLEDGE, spawn: fakeSpawn(stream).spawn, readFile }).runStep({ prompt: 'p', timeoutMs: 1000, budgetUsd: 1, onEvent: (e) => seen.push(e) });
+  await createAgent({ profile: PROFILE, workspace: WORKSPACE, knowledge: KNOWLEDGE, spawn: fakeSpawn(stream).spawn, readFile }).runStep({ prompt: 'p', timeoutMs: 1000, onEvent: (e) => seen.push(e) });
   assert.deepEqual(seen.slice(0, 5), [
     { kind: 'tool_use', id: 'a1', name: 'Agent', input: { subagent_type: 'implementer', prompt: 'spec' } },
     { kind: 'thinking', text: 'leo la spec', parent: 'a1' },
@@ -834,7 +834,7 @@ test('runInvestigation: reply run prompt + delimited handoff block + investigati
   assert.deepEqual(after(args, '--tools'), ['Read,Grep,Glob']);
   assert.deepEqual(after(args, '--model'), ['opus']);
   assert.deepEqual(after(args, '--effort'), ['high']);
-  assert.deepEqual(after(args, '--max-budget-usd'), ['3']);
+  assert.ok(!args.includes('--max-budget-usd'), 'the agent never sees a budget');
   assert.equal(opts.env.GH_TOKEN, undefined);
 });
 
@@ -881,7 +881,7 @@ test('runWork: read-only tools only (no Bash/Edit/Write), PROPOSE instructions, 
   assert.deepEqual(Object.keys(mcpServersOf(args)), ['codegraph', 'acme-db']);
   assert.deepEqual(after(args, '--model'), ['opus']);
   assert.deepEqual(after(args, '--effort'), ['high']);
-  assert.deepEqual(after(args, '--max-budget-usd'), ['3']);
+  assert.ok(!args.includes('--max-budget-usd'), 'the agent never sees a budget');
   assert.equal(opts.env.GH_TOKEN, undefined);
 });
 
@@ -1019,7 +1019,7 @@ test('reply runs cannot read the checkout beside the path to the configured skil
   }
 });
 
-test('runExecution: bypassPermissions, own settings only, budget, no GitHub token, and only the approved proposal in the prompt', async () => {
+test('runExecution: bypassPermissions, own settings only, no budget flag, no GitHub token, and only the approved proposal in the prompt', async () => {
   const { spawn, calls } = fakeSpawn(RESULT('RESULT: done'));
   const agent = createAgent({ profile: PROFILE, workspace: WORKSPACE, knowledge: KNOWLEDGE, spawn, readFile });
   const proposal = {
@@ -1042,7 +1042,7 @@ test('runExecution: bypassPermissions, own settings only, budget, no GitHub toke
   const prompt = args[1];
   assert.deepEqual(after(args, '--permission-mode'), ['bypassPermissions']);
   assert.deepEqual(after(args, '--setting-sources'), ['project,local']);
-  assert.deepEqual(after(args, '--max-budget-usd'), ['5']);
+  assert.ok(!args.includes('--max-budget-usd'), 'the agent never sees a budget');
   assert.deepEqual(after(args, '--add-dir'), ['/tmp/outbox/7']);
   assert.ok(!args.includes('--restricted'));
   assert.equal(opts.env.GH_TOKEN, undefined);

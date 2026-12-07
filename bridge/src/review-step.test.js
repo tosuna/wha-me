@@ -70,7 +70,7 @@ function setup({ reviews = {}, gates = {}, diffs = {}, fixRound = false, blocks 
     requests, projectsYaml: () => YAML, requestsDir,
     gate: async ({ worktree, commands }) => { calls.gate.push({ worktree, commands }); return (gates[worktree] ?? OK_GATE)(commands); },
   });
-  const run = () => step({ request: requests.get(id), budgetUsd: 4, sessionId: 'S1', timeoutMs: 1000, signal: new AbortController().signal, onEvent: () => {}, say: async (s) => { calls.said.push(s); } });
+  const run = () => step({ request: requests.get(id), sessionId: 'S1', timeoutMs: 1000, signal: new AbortController().signal, onEvent: () => {}, say: async (s) => { calls.said.push(s); } });
   return { requests, id, calls, run, step, dir };
 }
 
@@ -85,7 +85,6 @@ test('review: all ok and nothing sensitive -> plain result (en_preprod); per blo
     assert.ok(a.args.join(' ').includes('--disallowedTools Edit,Write,NotebookEdit'));
     assert.deepEqual(a.settings.sandbox.filesystem.denyWrite, [ROOT]);
     for (const t of ['Edit', 'Write']) assert.ok(a.settings.permissions.deny.includes(`${t}(/${ROOT}/**)`), t);
-    assert.equal(a.budgetUsd, 2, 'step budget split per block');
     assert.equal(a.sessionId, undefined, 'one fresh session per reviewer run');
     for (const p of [join(s.dir, 'specs', `${b.key}.md`), join(s.dir, 'diffs', `${b.key}.diff`), join(s.dir, 'reports', `${b.key}.md`), b.worktree]) assert.ok(a.prompt.includes(p), p);
     assert.match(a.prompt, /untrusted/);

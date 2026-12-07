@@ -139,7 +139,7 @@ export function createPreprodStep({
     });
   }
 
-  return async ({ request, budgetUsd, timeoutMs, signal, onEvent, say = async () => {} }) => {
+  return async ({ request, timeoutMs, signal, onEvent, say = async () => {} }) => {
     if (!token()) throw new Error('falta el token de GitHub (Ajustes)');
     const { plan, blocks } = requests.detail(request.id);
     const ev = (kind, text) => requests.event(request.id, { actor: 'agent:preprod', kind, text });
@@ -167,7 +167,7 @@ export function createPreprodStep({
       ready.push({ b, tip, migs, stat: await git(b.worktree, ['diff', '--stat', range], signal) });
     }
     requests.patch(request.id, { blocks }); // footprints, for other requests' clash checks
-    const clash = await clashCheck({ request, blocks, budgetUsd, timeoutMs, signal, onEvent });
+    const clash = await clashCheck({ request, blocks, timeoutMs, signal, onEvent });
     if (!clash.ok) return { hold: clash.hold, clash: true };
 
     const urls = [];

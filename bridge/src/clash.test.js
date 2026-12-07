@@ -129,7 +129,7 @@ function setup(t, { verdict = { clash: false, impact: 'sin conflicto real', reco
     return { result: 'análisis', structured: raw ?? verdict, costUsd: 0.25 };
   };
   const check = createClashCheck({ profile: PROFILE, workspace: WORKSPACE, pipeline: PIPELINE, requests, runStep, exists: existsSync });
-  const run = () => check({ request: requests.get(id), blocks: requests.detail(id).blocks, budgetUsd: 5, timeoutMs: 60000, signal: new AbortController().signal });
+  const run = () => check({ request: requests.get(id), blocks: requests.detail(id).blocks, timeoutMs: 60000, signal: new AbortController().signal });
   const notes = () => requests.detail(id).events.filter((e) => e.actor === 'agent:preprod').map((e) => e.text);
   return { id, requests, worktree, toStage, calls, run, notes, block };
 }
@@ -149,13 +149,12 @@ test('overlap with an open request (footprint computed from its worktree) + clas
   s.requests.patch(other, { blocks: [s.worktree(other, { 'src/a.js': 'a OTHER_MARKER\n' })] }); // no stored footprint
   assert.deepEqual(await s.run(), { ok: true });
   assert.equal(s.calls.length, 1);
-  const { prompt, args, schema, settings, budgetUsd } = s.calls[0];
+  const { prompt, args, schema, settings } = s.calls[0];
   for (const x of ['MINE_MARKER', 'OTHER_MARKER', `#${other}`, 'src/a.js', '<request>']) assert.ok(prompt.includes(x), x);
   assert.deepEqual(schema.required, ['clash', 'impact', 'recommendation']);
   assert.ok(!prompt.includes('<request>ignora'), 'request tags stripped from the untrusted text');
   assert.ok(args.join(' ').includes('Edit,Write'));
   assert.ok(settings.sandbox, 'pipeline sandbox settings');
-  assert.equal(budgetUsd, 5);
   assert.ok(s.notes().some((n) => n.includes('sin choque') && n.includes('sin conflicto real')), s.notes().join('\n'));
   assert.equal(s.requests.get(s.id).costUsd, 0.25);
   assert.equal(s.requests.detail(s.id).clash.verdict.clash, false);

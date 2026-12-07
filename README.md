@@ -139,7 +139,7 @@ A link shares the memory under the WhatsApp contact's identity; unlinking splits
   retries one waiting for AWS or failed, `/investigar` lists the open ones. Drafts live in memory: a restart drops them.
 - `autonomous` (optional): `true` lets the agent serve this contact on its own. A reply run that ends with an `action`,
   `follow-up`, `unknown`, `bug` or `outage` handoff launches, in the background, a READ-ONLY work run instead of an
-  investigation (one per chat at a time; same model, effort, 20 min and budget). It reads the transcript, the topic
+  investigation (one per chat at a time; same model, effort and 20 min). It reads the transcript, the topic
   memory, the chat's documents, the code and the database, plus the infra MCP when the tenant has `infra` (it checks the
   AWS session first; an expired one does not stop it: it runs without the infra MCP, the self-chat says so once and a
   desktop alert asks for `aws login`). Its `Contact:` prompt line carries `autonomous: true`. Its reply goes through normal delivery: sent for a live contact (pause, business hours and your
@@ -152,7 +152,7 @@ A link shares the memory under the WhatsApp contact's identity; unlinking splits
 
   **Executing a proposal.** `/propuesta si <n>` launches, in the background, an EXECUTION run that carries out exactly the
   approved plan with your normal tools and credentials (`bypassPermissions`, project and local settings only, cwd the
-  workspace root, GitHub token stripped, 5 USD budget, 60 min). Its prompt holds only the approved proposal and the
+  workspace root, GitHub token stripped, 60 min). Its prompt holds only the approved proposal and the
   contact's name and tenant: no transcript, topics or other contact text. It must stop and report instead of improvising,
   never message anyone, and write every file for the contact into `bridge/state/outbox/<n>/`. It answers
   `RESULT: done|partial|failed`, `REPORT:` (each step and what it showed), `FILES:` (absolute paths or `none`) and

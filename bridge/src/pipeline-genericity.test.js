@@ -29,7 +29,7 @@ async function planRun(c) {
     profile: c.profile, workspace: c.workspace, pipeline: c.pipeline, requests, prodCode: { fresh: async () => {} }, projectsYaml: () => yamlOf(repo), requestsDir: mkdtempSync(join(tmpdir(), 'wa-gen-')),
     runStep: async (a) => { prompt = a.prompt; return { structured: plan, costUsd: 0 }; },
     execFile: async (cmd, args) => { exec.push([cmd, ...args].join(' ')); return { stdout: '' }; }, exists: () => false, copyFile: () => {},
-  })({ request: { id: 7, summary: 's' }, budgetUsd: 1, timeoutMs: 1 });
+  })({ request: { id: 7, summary: 's' }, timeoutMs: 1 });
   return { prompt, exec };
 }
 

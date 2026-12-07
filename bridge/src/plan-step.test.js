@@ -101,7 +101,7 @@ function setup({ structured = answer(PLAN), costUsd = 1.25, existing = [], envFi
     projectsYaml: () => YAML,
     requestsDir,
   });
-  const run = () => step({ request: requests.get(id), budgetUsd: 4, sessionId: 'S1', timeoutMs: 1000, signal: new AbortController().signal, onEvent: () => {}, say: async (s) => { calls.said.push(s); } });
+  const run = () => step({ request: requests.get(id), sessionId: 'S1', timeoutMs: 1000, signal: new AbortController().signal, onEvent: () => {}, say: async (s) => { calls.said.push(s); } });
   return { requests, id, calls, run, requestsDir };
 }
 
@@ -115,7 +115,7 @@ test('plan step: fresh prod code, read-only agent run, then worktrees/install/en
   assert.equal(s.calls.fresh, 1);
 
   const [a] = s.calls.runStep;
-  assert.deepEqual([a.budgetUsd, a.sessionId, a.timeoutMs], [4, 'S1', 1000]);
+  assert.deepEqual([a.sessionId, a.timeoutMs], ['S1', 1000]);
   assert.match(a.prompt, /<request>[\s\S]*comentarios predefinidos[\s\S]*<\/request>/);
   assert.equal(a.prompt.match(/<\/request>/g).length, 1, 'contact text cannot close the request block');
   assert.match(a.prompt, /untrusted/);
@@ -195,7 +195,7 @@ test('plan step: invalid plan, prepare failure and agent failure all throw with 
     execFile: async (cmd) => { if (cmd === 'npm') throw new Error('npm ci falló'); return { stdout: '' }; },
     exists: () => false, copyFile: () => {}, projectsYaml: () => YAML, requestsDir: s.requestsDir,
   });
-  await assert.rejects(step({ request: s.requests.get(s.id), budgetUsd: 4, say: async () => {} }), (e) => /npm ci falló/.test(e.message) && e.costUsd === 2);
+  await assert.rejects(step({ request: s.requests.get(s.id), say: async () => {} }), (e) => /npm ci falló/.test(e.message) && e.costUsd === 2);
 
   const crash = setup({ runStepError: Object.assign(new Error('claude exited 1'), { costUsd: 0.3 }) });
   await assert.rejects(crash.run(), (e) => e.message === 'claude exited 1' && e.costUsd === 0.3);

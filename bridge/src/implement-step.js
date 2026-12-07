@@ -126,7 +126,7 @@ export function createImplementStep({
     return branchCommits(b, signal);
   }
 
-  return async ({ request, budgetUsd, sessionId, resume, timeoutMs, signal, onEvent, say = async () => {} }) => {
+  return async ({ request, sessionId, resume, timeoutMs, signal, onEvent, say = async () => {} }) => {
     const projects = readProjects(projectsYaml());
     const { plan, blocks, evidence } = requests.detail(request.id);
     const dir = join(requestsDir, String(request.id));
@@ -144,7 +144,7 @@ export function createImplementStep({
 
       const t = await runStep({
         prompt: implementPrompt(request, evidence, plan, blocks, dir, exists, workspace.root, profile, playbook), settings: implementSettings(blocks, dir, projects, workspace),
-        cwd: dir, timeoutMs, budgetUsd, sessionId, resume, signal, onEvent,
+        cwd: dir, timeoutMs, sessionId, resume, signal, onEvent,
       });
       costUsd = Number(t.costUsd) || 0;
       const verdict = [...String(t.result ?? '').matchAll(/^RESULT:[ \t]*(ok|failed)\b[ \t]*(.*)$/gm)].at(-1);

@@ -543,7 +543,7 @@ export function createAgent({
       const t = infra ? { ...tenant, mcpServers: { ...tenant.mcpServers, infra }, allowedTools: [...tenant.allowedTools, ...INFRA_TOOLS] } : tenant;
       const args = [
         ...replyArgs(workspace, t, ownSkill, guard(docs)),
-        '--model', contact.model ?? 'opus', '--effort', contact.investigateEffort ?? 'high', '--max-budget-usd', '3',
+        '--model', contact.model ?? 'opus', '--effort', contact.investigateEffort ?? 'high',
       ];
       const { GH_TOKEN, GITHUB_TOKEN, ...env } = process.env;
       return run(prompt, args, INVESTIGATION_TIMEOUT, REPLY_CWD, env, replyOut(onEvent), signal);
@@ -568,10 +568,10 @@ export function createAgent({
         .then((t) => t.result);
     },
     // An owner-approved proposal (bridge.js): the job's mechanics (bypassPermissions, own settings only, cwd the workspace root)
-    // with the owner's credentials minus GitHub's, a budget cap and the outbox as the one extra dir. Resolves the result text.
+    // with the owner's credentials minus GitHub's and the outbox as the one extra dir. Resolves the result text.
     runExecution({ contact, proposal, outbox, onEvent, signal }) {
       const { GH_TOKEN, GITHUB_TOKEN, ...env } = process.env;
-      const args = ['--permission-mode', 'bypassPermissions', '--thinking-display', 'summarized', ...OWN_SETTINGS_ONLY, '--max-budget-usd', '5', '--add-dir', outbox];
+      const args = ['--permission-mode', 'bypassPermissions', '--thinking-display', 'summarized', ...OWN_SETTINGS_ONLY, '--add-dir', outbox];
       return run(executionPrompt(contact, proposal, outbox), args, EXECUTION_TIMEOUT, workspace.root, env, replyOut(onEvent), signal).then((t) => t.result);
     },
     // The real job run, sandboxed and without credentials; resolves the parsed trace (see parseStreamJson).
@@ -583,10 +583,10 @@ export function createAgent({
     // One Peticiones pipeline step (see pipeline.js): PIPELINE_SETTINGS sandbox, no credentials, CodeGraph only. sessionId starts
     // the step's session, resume (same id) re-enters it after a crash; args: step extras (e.g. --agent reviewer); settings: a
     // stricter variant of PIPELINE_SETTINGS (the read-only plan step). Resolves the trace.
-    runStep({ prompt, args = [], schema, timeoutMs, budgetUsd, sessionId, resume, signal, onEvent, cwd = workspace.root, settings = PIPELINE_SETTINGS }) {
+    runStep({ prompt, args = [], schema, timeoutMs, sessionId, resume, signal, onEvent, cwd = workspace.root, settings = PIPELINE_SETTINGS }) {
       const a = [
         '--permission-mode', 'bypassPermissions', '--thinking-display', 'summarized', ...OWN_SETTINGS_ONLY, '--settings', JSON.stringify(settings),
-        '--strict-mcp-config', '--mcp-config', codegraphMcp, '--max-budget-usd', String(budgetUsd),
+        '--strict-mcp-config', '--mcp-config', codegraphMcp,
         ...(resume ? ['--resume', resume] : sessionId ? ['--session-id', sessionId] : []), ...(schema ? ['--json-schema', JSON.stringify(schema)] : []), ...args,
       ];
       return run(prompt, a, timeoutMs, cwd, strippedEnv(), replyOut(onEvent), signal);

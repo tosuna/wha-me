@@ -102,8 +102,8 @@ const brief = (d) => stripTags(JSON.stringify({
   plan: { blocks: (d.plan?.blocks ?? []).map(({ key, project, goal }) => ({ key, project, goal })), migrations: d.plan?.migrations ?? [] },
 }));
 
-// requests: requests.js store; runStep: agent.runStep. -> check({ request, blocks (with footprint), budgetUsd, timeoutMs, signal,
-// onEvent }) -> { ok: true } | { ok: false, hold }. The tech lead's cost goes straight to the request.
+// requests: requests.js store; runStep: agent.runStep. -> check({ request, blocks (with footprint), timeoutMs, signal, onEvent })
+// -> { ok: true } | { ok: false, hold }. The tech lead's cost goes straight to the request.
 // profile: the owner (named in the clash events, language of the verdict); workspace / pipeline: config sections.
 export function createClashCheck({ profile, workspace, pipeline, requests, runStep, execFile = promisify(nodeExecFile), exists = existsSync }) {
   const settings = planSettings(workspace.root);
@@ -158,7 +158,7 @@ export function createClashCheck({ profile, workspace, pipeline, requests, runSt
     ].join('\n');
   }
 
-  return async ({ request, blocks, budgetUsd, timeoutMs, signal, onEvent }) => {
+  return async ({ request, blocks, timeoutMs, signal, onEvent }) => {
     const ev = (text) => requests.event(request.id, { actor: 'agent:preprod', kind: 'note', text });
     const others = [...await registry({ requests, selfId: request.id, git, exists, signal }), ...await stage(blocks, signal)];
     const found = overlaps(blocks.map((b) => ({ project: b.project, ...b.footprint })), others);
@@ -191,7 +191,7 @@ export function createClashCheck({ profile, workspace, pipeline, requests, runSt
     try {
       const t = await runStep({
         prompt: await prompt(request, blocks, found, others, signal), args: ARGS, schema: CLASH_SCHEMA, settings,
-        budgetUsd, timeoutMs: Math.min(timeoutMs ?? Infinity, 15 * 60 * 1000), signal, onEvent,
+        timeoutMs: Math.min(timeoutMs ?? Infinity, 15 * 60 * 1000), signal, onEvent,
       });
       cost = Number(t.costUsd) || 0;
       verdict = parseClash(t.structured);
