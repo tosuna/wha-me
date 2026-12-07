@@ -18,10 +18,11 @@ export const awsPreflight = () => promisify(nodeExecFile)('aws', ['sts', 'get-ca
 
 // parse: core.parseAgentOutput with the bridge's options; send(jid, bubbles) -> false if blocked (bridge sendBubbles);
 // paused: () => the owner's /pausa; hasInfra(contact): its tenant has knowledge.tenants.<t>.infra.
+// transcriptOf(jid): the chat as it is now, read at each launch: it then holds the bubbles the reply run just sent.
 // parse(text, { propose }): propose for work runs. onWork({ n, jid, contact }, out, run): a finished work run's output (bridge.js).
-export function createInvestigations({ agent, parse, say, notify, trace, runLog, send, paused, hasInfra, preflight = awsPreflight, log, onWork }) {
+export function createInvestigations({ agent, parse, say, notify, trace, runLog, send, paused, hasInfra, transcriptOf, preflight = awsPreflight, log, onWork }) {
   // ponytail: in memory, numbered per process; a restart loses open drafts (the owner answers by hand). Persist if that matters.
-  const open = new Map(); // n -> { n, jid, contact, handoff, transcript, health, topics, work, state, bubbles }
+  const open = new Map(); // n -> { n, jid, contact, handoff, health, topics, work, state, bubbles }
   let next = 0;
   const noun = (i) => (i.work ? 'trabajo' : 'investigación');
 
@@ -55,7 +56,7 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
     let out;
     try {
       const onEvent = (e) => { t.event(e); run.event(e); };
-      r = await agent[i.work ? 'runWork' : 'runInvestigation']({ contact, transcript: i.transcript, health: i.health, topics: i.topics, handoff: i.handoff, onEvent, ...(i.noInfra && { infra: false }) });
+      r = await agent[i.work ? 'runWork' : 'runInvestigation']({ contact, transcript: transcriptOf(jid), health: i.health, topics: i.topics, handoff: i.handoff, onEvent, ...(i.noInfra && { infra: false }) });
       out = parse(r.result, { propose: !!i.work });
     } catch (e) {
       t.decision({ error: e });
@@ -85,12 +86,12 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
 
   return {
     // After a reply run (bridge.js reply), shadow or live. Never awaits the investigation.
-    maybeStart({ jid, contact, handoff, transcript, health, topics }) {
+    maybeStart({ jid, contact, handoff, health, topics }) {
       const work = !!contact.autonomous && WORK_TRIGGERS.has(handoff?.type);
       if (!work && (!contact.investigate || !TRIGGERS.has(handoff?.type) || !hasInfra(contact))) return;
       const running = [...open.values()].find((i) => i.jid === jid && i.state === 'running');
       if (running) return log(`[${contact.name}] ${noun(running)} ${running.n} en curso: se ignora el nuevo ${handoff.type}`);
-      const i = { n: ++next, jid, contact, handoff, transcript, health, topics, work };
+      const i = { n: ++next, jid, contact, handoff, health, topics, work };
       open.set(i.n, i);
       start(i);
     },

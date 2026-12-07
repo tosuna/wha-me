@@ -2591,6 +2591,13 @@ test('work run: a live contact gets its REPLY sent; the handoff is stored; a PRO
   assert.deepEqual({ ...p, createdAt: typeof p.createdAt }, { id: 1, jid: BEA, contact: 'Bea', ...PROP, status: 'pending', createdAt: 'number', shadow: false });
 });
 
+// The reply run already greeted: a work run reading the pre-reply transcript greets again ("Buen dia" twice in two minutes).
+test('work run: sees the bubbles the reply run just sent, not the transcript from before them', async () => {
+  const s = working({ contacts: AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c)) });
+  await triggered(s);
+  assert.deepEqual(s.calls.work[0].transcript.map((e) => e.text), ['no carga', 'va, lo reviso']);
+});
+
 test('work run: a failed send to the contact still leaves the proposal persisted and posted to the owner', async () => {
   const s = working({
     contacts: AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c)),
