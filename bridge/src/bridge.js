@@ -562,10 +562,24 @@ export function createBridge({
       run.finish({ result: raw, decision: out, outcome: 'superseded' });
       return;
     }
-    // Its messages got answered while it ran (a work run's REPLY): that answer stands.
+    // Its messages got answered while it ran (a work run's REPLY): that answer stands. The mark only dedups what reaches the
+    // contact: an APPROVE, IMPLEMENT or petición still goes through act()'s checks, with no bubbles at all (a failed APPROVE's
+    // canned ack would repeat that answer too; the owner still gets the notes and the handoff). No work run, no feedback.
     if (!note && covers <= store.getAnswered(jid)) {
-      log(`[${label}] ya contestado mientras corría`);
-      run.finish({ result: raw, decision: out, outcome: 'answered' });
+      if (!out.approve && !out.implement && out.handoff?.type !== 'feature-request') {
+        log(`[${label}] ya contestado mientras corría`);
+        run.finish({ result: raw, decision: out, outcome: 'answered' });
+        return;
+      }
+      log(`[${label}] ya contestado mientras corría: solo sus acciones`);
+      let outcome;
+      try {
+        outcome = await act(jid, contact, { ...out, bubbles: [] }, run, { label, teamSpoke: () => (spoke.get(jid) ?? 0) !== spoke0, quiet: true });
+      } catch (e) {
+        run.fail(e);
+        throw e;
+      }
+      run.finish({ result: raw, decision: out, outcome });
       return;
     }
     // A work run will answer this batch: the reply run's ack would be a second message repeating it. act() holds it instead.
@@ -589,7 +603,8 @@ export function createBridge({
   // label: the contact name, or for a group its name + who triggered; teamSpoke: someone outside respondTo wrote meanwhile.
   // delegated: a work run answers this batch; the final bubbles (after any APPROVE fallback) are held for it (releaseHeld).
   // covers: the newest message the answer covers (lastAskSeq), marked answered once it reaches the contact.
-  async function act(jid, contact, out, run, { label = contact.name, teamSpoke = () => false, delegated = false, covers } = {}) {
+  // quiet: its batch is answered already; actions only, nothing reaches the contact (not even a canned ack).
+  async function act(jid, contact, out, run, { label = contact.name, teamSpoke = () => false, delegated = false, covers, quiet = false } = {}) {
     let { bubbles, handoff } = out;
     const shown = delegated ? { ...out, bubbles: [] } : out;
     const { implement, approve } = out;
@@ -651,6 +666,7 @@ export function createBridge({
         notify({ title: 'wha-me: necesitas intervenir', message: `${contact.name}: ${summary}`, key: `handoff:${jid}:approval:${summary}` });
       }
     }
+    if (quiet) bubbles = [];
     if (delegated && bubbles.length) {
       store.setHeld(jid, bubbles, clock.now().getTime());
       bubbles = [];
@@ -674,6 +690,8 @@ export function createBridge({
   async function workDone({ n, jid, contact, covers }, out, run) {
     const { bubbles, handoff } = out;
     const shadow = shadowFor(jid);
+    // The ack it answers, read before any await: it already left the active runs, so a newer batch's may land meanwhile.
+    const ack = store.getHeld(jid);
     const effects = [out.approve && 'APPROVE', out.implement && 'IMPLEMENT'].filter(Boolean);
     if (effects.length) log(`[${contact.name}] trabajo ${n}: se ignora ${effects.join(' e ')} (corrida de solo lectura)`);
     if (handoff) {
@@ -681,10 +699,8 @@ export function createBridge({
       store.addHandoff(jid, { type: handoff.type, blocking: handoff.blocking, summary: handoff.fields?.summary ?? '', at: clock.now().getTime(), shadow });
       if (handoff.blocking) notify({ title: 'wha-me: necesitas intervenir', message: `${shadow ? '(sombra) ' : ''}${contact.name}: ${summary}`, key: `handoff:${jid}:${handoff.type}:${summary}` });
     }
-    // The batch it answered skips its reply run (answered mark): its own feature request is registered here.
-    await registerRequest(jid, contact, handoff);
-    // Persisted before anything is sent: a failed delivery must not lose them. Posted to the owner even then (finally);
-    // the delivery error still propagates to the run's completion handler. A failed write only drops that proposal.
+    // Persisted before anything is awaited or sent: a restart or a failed delivery must not lose them. Posted to the owner even
+    // then (finally); the delivery error still propagates to the run's completion handler. A failed write only drops that proposal.
     const proposals = [];
     const unsaved = [];
     for (const f of out.proposals ?? []) {
@@ -697,15 +713,16 @@ export function createBridge({
       }
     }
     try {
+      // The batch it answered skips its reply run (answered mark): its own feature request is registered here.
+      await registerRequest(jid, contact, handoff);
       // A delivered REPLY replaces the held ack; an empty REPLY releases it.
-      if (!bubbles.length) await say(`TRABAJO ${n} · ${contact.name}: terminó sin respuesta para el contacto${(await releaseHeld(jid, contact)) === 'sent' ? '; le mandé el acuse pendiente' : ''}`);
+      if (!bubbles.length) await say(`TRABAJO ${n} · ${contact.name}: terminó sin respuesta para el contacto${ack && (await releaseHeld(jid, contact, ack)) === 'sent' ? '; le mandé el acuse pendiente' : ''}`);
       if (shadow) {
-        if (bubbles.length) store.clearHeld(jid);
+        if (bubbles.length && ack) store.clearHeld(jid, ack);
         if (bubbles.length || handoff) await say(fmtDraft('sombra', jid, contact, { bubbles, handoff, implement: null }));
       } else {
         // Its REPLY did not reach the contact: blocked -> the held ack (through the same guard) answers instead; withheld ->
         // nothing may reach them, that ack included; deferred -> kept, the opening's send clears it.
-        const ack = store.getHeld(jid); // the one it answers, read before deliver() awaits: a newer batch's may land meanwhile
         const sent = await deliver(jid, contact, bubbles, [], undefined, covers);
         if (sent === 'blocked' && ack) await releaseHeld(jid, contact, ack);
         else if (sent === 'withheld' && ack) store.clearHeld(jid, ack);

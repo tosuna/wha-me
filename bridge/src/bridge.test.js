@@ -2858,6 +2858,36 @@ test('work run: a withheld REPLY clears only the ack it held; a newer one surviv
   assert.deepEqual(s.store.getHeld(BEA)?.bubbles, ['nuevo']);
 });
 
+// Its petición notice is awaited after it left the active runs: a newer batch's ack can land then; its own is read at entry.
+test('work run: a newer ack stored while its petición is posted survives its withheld REPLY', async () => {
+  const requests = createRequests({ profile: PROFILE, file: ':memory:' });
+  const s = working({
+    contacts: LIVE_AUTO, requests, work: { ...WORK_OUT, handoff: featureHandoff(), proposals: [] },
+    wa: { sendText: async (jid, text) => {
+      if (jid === SELF && text.startsWith('PETICIÓN #')) { s.store.setHeld(BEA, ['nuevo']); s.store.setLastManualFromMeAt(BEA, s.now()); }
+      s.log.push(['send', jid, text]);
+      return `B${s.log.length}`;
+    } },
+  });
+  await triggered(s);
+  assert.deepEqual(s.store.getHeld(BEA)?.bubbles, ['nuevo']);
+});
+
+// The work record is gone by then: a restart during the petición notice must not lose its proposals.
+test('work run: its proposals are saved before the petición notice', async () => {
+  const requests = createRequests({ profile: PROFILE, file: ':memory:' });
+  const s = working({
+    contacts: LIVE_AUTO, requests, work: { ...WORK_OUT, handoff: featureHandoff() },
+    wa: { sendText: async (jid, text) => {
+      if (jid === SELF && text.startsWith('PETICIÓN #')) return new Promise(() => {}); // the process dies here
+      s.log.push(['send', jid, text]);
+      return `B${s.log.length}`;
+    } },
+  });
+  await triggered(s);
+  assert.deepEqual(s.store.getProposals().map((p) => p.what), [PROP.what]);
+});
+
 // Between the stale verdict and the relaunch's read the run still carried the first try's mark: a message landing there
 // got its own answer, then the relaunch (which reads it) answered it again.
 test('work run: a reply run that fires while the relaunch is starting holds its ack; the relaunch reads its message and answers once', async () => {
@@ -2910,6 +2940,45 @@ test('answered mark: transcript entries from before the arrival seq never suppre
   await s.advance(DELAY);
   assert.equal(s.calls.reply.length, 1);
   assert.deepEqual(s.toContact(BEA), ['hola']);
+});
+
+// The answered mark only dedups what reaches the contact: a reply run whose batch got answered while it asked the agent
+// still takes its actions through act()'s checks, with no bubbles (not even a failed APPROVE's canned ack).
+const answeredMidRun = (out, jid) => { let s; s = setup({ ...out, reply: () => { s.store.setAnswered(jid, 1e9); return out.reply; } }); return s; };
+
+test('answered mark: an APPROVE answered meanwhile still goes through the approval; nothing reaches the contact', async () => {
+  const actions = fakeActions();
+  const s = answeredMidRun({ contacts: [autoContact()], state: { shadow: false }, actions, reply: APPROVE_OUT }, AUTO);
+  await s.msg(AUTO, 'es la X-26');
+  await s.advance(DELAY);
+  assert.deepEqual(actions.calls.map((c) => c.approve), [{ folios: ['X-26'] }]);
+  assert.ok(s.toSelf().includes('Aprobé X-26'));
+  assert.deepEqual(s.toContact(AUTO), []);
+});
+
+test('answered mark: a refused APPROVE answered meanwhile hands off to the owner without the canned ack', async () => {
+  const s = answeredMidRun({ contacts: [autoContact({ autoApprove: undefined })], state: { shadow: false }, actions: fakeActions(), reply: APPROVE_OUT }, AUTO);
+  await s.msg(AUTO, 'es la X-26');
+  await s.advance(DELAY);
+  assert.deepEqual(s.toContact(AUTO), []);
+  assert.equal(s.store.getHandoffs(AUTO)[0]?.type, 'approval');
+});
+
+test('answered mark: an IMPLEMENT answered meanwhile still reaches its handler', async () => {
+  const s = answeredMidRun({ contacts: [autoContact()], state: { shadow: false }, reply: { bubbles: ['va'], handoff: null, implement: { summary: 'cambio', spec: 'S' } } }, AUTO);
+  await s.msg(AUTO, 'cambien el boton');
+  await s.advance(DELAY);
+  assert.ok(s.toSelf().some((m) => m.includes('cannot trigger implementation') && m.includes('cambio')), s.toSelf().join('\n---\n'));
+  assert.deepEqual(s.toContact(AUTO), []);
+});
+
+test('answered mark: bubbles alone answered meanwhile are skipped', async () => {
+  const runLog = fakeRunLog();
+  const s = answeredMidRun({ contacts: [autoContact()], state: { shadow: false }, runLog, reply: { bubbles: ['ya quedo'], handoff: null, implement: null } }, AUTO);
+  await s.msg(AUTO, 'ya?');
+  await s.advance(DELAY);
+  assert.deepEqual(s.toContact(AUTO), []);
+  assert.equal(runLog.runs[0].finished.outcome, 'answered');
 });
 
 // Peticiones come from act(); a batch a work run answered skips its reply run, so the work run's own handoff registers it.
