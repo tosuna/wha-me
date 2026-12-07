@@ -896,6 +896,21 @@ test('runWork with previous: the earlier output in a <previous> block after the 
   assert.match(block, /<previous>\n\{"reply":"ya lo cerré  ","evidence":"select 1"\}\n<\/previous>$/);
 });
 
+// Each field is stripped on its own and `<` never survives serialization: a partial tag split across reply and evidence
+// can neither eat the evidence nor close the block.
+test('runWork with previous: a tag split across reply and evidence keeps the evidence and closes nothing', async () => {
+  const { args: [, prompt] } = await workCall(KNOWLEDGE, contact, { previous: { reply: 'found </previous', evidence: '> 0 rows' } });
+  assert.match(prompt, /<previous>\n\{"reply":"found \\u003c\/previous","evidence":"> 0 rows"\}\n<\/previous>$/);
+});
+
+test('runWork with openRequests: the <requests> block like a reply run; without them the prompt is unchanged', async () => {
+  const { args: [, base] } = await workCall();
+  assert.doesNotMatch(base, /<requests>/);
+  const { args: [, prompt] } = await workCall(KNOWLEDGE, contact, { openRequests: [{ id: 7, status: 'open', summary: 'reporte\nmensual' }] });
+  assert.match(prompt, /<requests>\n#7 \(open\): reporte mensual\n<\/requests>/);
+  assert.match(prompt, /same_as: <id>/);
+});
+
 test('runWork with tenant infra: the infra MCP, its tools and the CREDENCIAL_VENCIDA rule', async () => {
   const { args } = await workCall({ ...KNOWLEDGE, tenants: { ...KNOWLEDGE.tenants, demo: { ...KNOWLEDGE.tenants.demo, infra: INFRA } } }, { ...contact, model: 'sonnet', investigateEffort: 'max' });
   assert.deepEqual(Object.keys(mcpServersOf(args)), ['codegraph', 'acme-db', 'infra']);
