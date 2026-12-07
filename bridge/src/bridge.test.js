@@ -2576,6 +2576,7 @@ test('work run: shadow -> its REPLY is a [sombra] draft, nothing reaches the con
   assert.equal(s.toSelf()[2], '[sombra · WA] → Bea:\n\nya revisé: el registro 12 sigue abierto\n\nte preparo el cierre');
   assert.equal(s.toSelf()[3], PROPUESTA_1('[sombra] '));
   assert.deepEqual(s.toContact(BEA), []);
+  assert.equal(s.store.getHeld(BEA), undefined);
 });
 
 test('work run: a live contact gets its REPLY sent; the handoff is stored; a PROPOSE becomes a persisted pending proposal', async () => {
@@ -2675,6 +2676,91 @@ test('work run: a delivery error of its REPLY reaches the owner', async () => {
   });
   await triggered(s);
   assert.ok(s.toSelf().some((m) => m.startsWith('ERROR deliver · Bea') && m.includes('socket cerrado')), s.toSelf().join('\n---\n'));
+  const restarted = setup({ dir: s.dir, contacts: LIVE_AUTO });
+  await restarted.bridge.restorePending();
+  assert.deepEqual(restarted.toContact(BEA), ACTION_REPLY.bubbles);
+});
+
+for (const [failure, work, notice] of [
+  ['timeout', () => Promise.reject(new Error('timeout')), /TRABAJO 1 falló.*timeout.*\/investigar 1/],
+  ['credentials', { ...WORK_OUT, handoff: { type: 'credentials', fields: { evidence: 'CREDENCIAL_VENCIDA: ExpiredToken' } } }, /TRABAJO en espera.*ExpiredToken.*\/investigar 1/],
+]) {
+  test(`work run: ${failure} notice survives a rejected fallback send`, async () => {
+    const s = working({
+      contacts: LIVE_AUTO, work,
+      wa: { sendText: async (jid, text) => {
+        if (jid === BEA) throw new Error('socket cerrado');
+        s.log.push(['send', jid, text]);
+        return `B${s.log.length}`;
+      } },
+    });
+    await triggered(s);
+    assert.ok(s.toSelf().some((m) => notice.test(m)), s.toSelf().join('\n'));
+    assert.ok(s.logs.some((m) => m.includes('socket cerrado')));
+    assert.deepEqual(s.store.getHeld(BEA)?.bubbles, ACTION_REPLY.bubbles);
+  });
+}
+
+test('restorePending: keeps an unsent fallback, skips replay after a partial send, and restores other chats', async () => {
+  const s = setup({
+    state: { shadow: false },
+    wa: { sendText: async (jid, text) => {
+      if (text === 'primer intento' || text === 'segunda burbuja') throw new Error('socket cerrado');
+      s.log.push(['send', jid, text]);
+      return `B${s.log.length}`;
+    } },
+  });
+  s.store.setHeld(BEA, ['primer intento']);
+  s.store.setHeld(DALIA, ['primera burbuja', 'segunda burbuja']);
+  s.store.setHeld(INIGO, ['otro chat']);
+  s.store.setPending(INIGO, s.now());
+  await s.bridge.restorePending();
+  assert.deepEqual(s.toContact(INIGO), ['otro chat']);
+  assert.ok(s.toSelf().includes('restored pending replies: Íñigo Muestra'));
+  assert.ok(s.toSelf().some((m) => m.startsWith('ERROR deliver · Bea')));
+  assert.ok(s.toSelf().some((m) => m.startsWith('ERROR deliver · Dalia')));
+  const restarted = setup({ dir: s.dir, state: { shadow: false } });
+  await restarted.bridge.restorePending();
+  assert.deepEqual(restarted.toContact(BEA), ['primer intento']);
+  assert.deepEqual(s.toContact(DALIA), ['primera burbuja']);
+  assert.deepEqual(restarted.toContact(DALIA), []);
+  assert.deepEqual(restarted.toContact(INIGO), []);
+});
+
+for (const answer of ['phone', 'portal', 'bridge', 'restart', 'no answer']) {
+  test(`deferred fallback: ${answer} before opening`, async () => {
+    let open = false;
+    const s = setup({ state: { shadow: false }, core: { isWithinHours: () => open } });
+    s.store.setHeld(BEA, ['acuse']);
+    await s.bridge.restorePending();
+    assert.deepEqual(s.toContact(BEA), []);
+    if (answer === 'restart') {
+      const restarted = setup({ dir: s.dir, state: { shadow: false } });
+      await restarted.bridge.restorePending();
+      assert.deepEqual(restarted.toContact(BEA), ['acuse']);
+      return;
+    }
+    open = true;
+    if (answer === 'phone') await s.msg(BEA, 'ya respondí', { fromMe: true });
+    if (answer === 'portal') await s.bridge.sendManual(BEA, ['ya respondí']);
+    if (answer === 'bridge') {
+      await s.msg(BEA, 'otra pregunta');
+      await s.advance(DELAY);
+    }
+    // The phone/portal owner is no longer active when office hours open.
+    await s.advance(3_600_000 + DELAY);
+    assert.equal(s.toContact(BEA).includes('acuse'), answer === 'no answer');
+    assert.equal(s.store.getHeld(BEA), undefined);
+  });
+}
+
+test('restorePending: shadow shows the fallback to the owner and clears it without sending', async () => {
+  const s = setup();
+  s.store.setHeld(BEA, ['acuse']);
+  await s.bridge.restorePending();
+  assert.deepEqual(s.toContact(BEA), []);
+  assert.ok(s.toSelf().some((m) => m.startsWith('[no enviado') && m.endsWith('acuse')));
+  assert.equal(s.store.getHeld(BEA), undefined);
 });
 
 test('work run: a restart mid-run sends the held ack and tells the owner', async () => {

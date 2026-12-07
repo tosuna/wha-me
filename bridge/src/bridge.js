@@ -179,6 +179,7 @@ export function createBridge({
     delayMs: () => nextDelay,
   });
   const unread = new Map(); // jid -> message keys to mark read when we answer
+  const releasingHeld = new WeakSet(); // held entries with a release in progress
   const busy = new Set(); // jids with a reply run in flight
   const triggers = new Map(); // group jid -> latest respondTo message { key, message }, quoted by the reply
   const spoke = new Map(); // group jid -> count of messages from anyone outside respondTo (the owner included)
@@ -462,7 +463,11 @@ export function createBridge({
       const contact = contactOf(jid);
       if (!contact) { store.clearHeld(jid); continue; }
       await say(`TRABAJO interrumpido por un reinicio · ${contact.name}: le mando el acuse pendiente`);
-      await releaseHeld(jid, contact);
+      try {
+        await releaseHeld(jid, contact);
+      } catch (e) {
+        await say(`ERROR deliver · ${contact.name}\n${e?.message ?? e}`);
+      }
     }
     const names = [];
     for (const [jid, due] of Object.entries(store.getPending())) {
@@ -662,10 +667,10 @@ export function createBridge({
       }
     }
     try {
-      // Its REPLY is the answer, so the reply run's held ack is dropped; none -> that ack goes out after all.
-      if (bubbles.length) store.clearHeld(jid);
-      else await say(`TRABAJO ${n} · ${contact.name}: terminó sin respuesta para el contacto${(await releaseHeld(jid, contact)) ? '; le mandé el acuse pendiente' : ''}`);
+      // A delivered REPLY replaces the held ack; an empty REPLY releases it.
+      if (!bubbles.length) await say(`TRABAJO ${n} · ${contact.name}: terminó sin respuesta para el contacto${(await releaseHeld(jid, contact)) ? '; le mandé el acuse pendiente' : ''}`);
       if (shadow) {
+        if (bubbles.length) store.clearHeld(jid);
         if (bubbles.length || handoff) await say(fmtDraft('sombra', jid, contact, { bubbles, handoff, implement: null }));
       } else {
         await deliver(jid, contact, bubbles);
@@ -791,9 +796,11 @@ export function createBridge({
     }
   }
 
-  // false = blocked by the secret guard (nothing sent).
+  // false = blocked by the secret guard or a canceled fallback (nothing sent).
   // The first bubble quotes the latest triggering group message, if any.
-  async function sendBubbles(jid, bubbles) {
+  async function sendBubbles(jid, bubbles, held) {
+    const canceled = () => held && store.getHeld(jid) !== held;
+    if (canceled()) return false;
     if (bubbles.some(leaks)) {
       await say(`${SECRET_ALERT}\nTo: ${contactOf(jid)?.name ?? jid}`);
       return false;
@@ -803,16 +810,20 @@ export function createBridge({
     let quoted = triggers.get(jid);
     triggers.delete(jid);
     if (keys?.length) await wa.markRead(keys);
+    let first = true;
     for (const text of bubbles) {
       for (let left = core.typingMs(text); left > 0; left -= COMPOSING_REFRESH_MS) {
         await wa.sendPresence(jid, 'composing');
         await clock.sleep(Math.min(left, COMPOSING_REFRESH_MS));
       }
+      if (first && canceled()) return false;
+      const ack = first ? store.getHeld(jid) : null;
       const id = await (quoted ? wa.sendText(jid, text, { quoted }) : wa.sendText(jid, text));
+      if (ack && store.getHeld(jid) === ack) store.clearHeld(jid);
+      first = false;
       quoted = null;
       store.addSentId(id);
       append(jid, { author: OWNER, bot: true, text, at: clock.now().getTime() }); // the agent's words, not the owner's
-      store.clearHeld(jid); // the contact got an answer: a held ack would repeat it
       await clock.sleep(core.bubbleGapMs());
     }
     return true;
@@ -850,7 +861,9 @@ export function createBridge({
     if (keys?.length) await wa.markRead(keys);
     for (const [entry, send] of sends) {
       store.setLastManualFromMeAt(jid, clock.now().getTime()); // set before sending: a run in flight is discarded
+      const ack = store.getHeld(jid);
       const id = await send();
+      if (ack && store.getHeld(jid) === ack) store.clearHeld(jid);
       const at = clock.now().getTime();
       store.addSentId(id);
       append(jid, { author: OWNER, ...entry, at });
@@ -931,30 +944,37 @@ export function createBridge({
     if (ok) await deliver(job.jid, contact, bubbles);
   }
 
-  // The ack act() held for a work run that will not answer (failed, empty REPLY, lost to a restart, slot taken): it goes
-  // out after all, through deliver(). -> its bubbles, or null when none was held.
-  async function releaseHeld(jid, contact) {
-    const held = store.getHeld(jid);
-    if (!held) return null;
-    store.clearHeld(jid);
-    await deliver(jid, contact, held.bubbles);
-    return held.bubbles;
+  // The stored entry's identity lets a deferred release detect cancellation or replacement.
+  // Returns true only when the acknowledgement is sent now.
+  async function releaseHeld(jid, contact, held = store.getHeld(jid)) {
+    if (!held || store.getHeld(jid) !== held || releasingHeld.has(held)) return false;
+    releasingHeld.add(held);
+    try {
+      return await deliver(jid, contact, held.bubbles, [], held);
+    } finally {
+      releasingHeld.delete(held);
+    }
   }
 
   // files: an execution's outbox files ({ path, name, mimetype }), sent after the bubbles (none if those were blocked).
-  async function deliver(jid, contact, bubbles, files = []) {
-    if (!bubbles?.length && !files.length) return;
+  async function deliver(jid, contact, bubbles, files = [], held) {
+    if (!bubbles?.length && !files.length) return false;
     const st = store.getState();
     // Held for the owner to send themselves; ownerActive = they are handling the chat right now.
-    if (shadowFor(jid) || st.paused || ownerActive(jid)) {
-      return say([`[no enviado · ${via(jid)}] → ${contact.name}:`, ...bubbles, ...(files.length ? [`Archivos: ${files.map((f) => f.path).join(', ')}`] : [])].join('\n\n'));
+    const shadow = shadowFor(jid);
+    if (shadow || st.paused || ownerActive(jid)) {
+      if (shadow && held) store.clearHeld(jid);
+      await say([`[no enviado · ${via(jid)}] → ${contact.name}:`, ...bubbles, ...(files.length ? [`Archivos: ${files.map((f) => f.path).join(', ')}`] : [])].join('\n\n'));
+      return false;
     }
     if (!inHours(jid)) {
-      clock.setTimer(() => deliver(jid, contact, bubbles, files).catch((e) => say(`ERROR deliver · ${contact.name}\n${e.message}`)), msUntilOpening());
-      return;
+      clock.setTimer(() => (held ? releaseHeld(jid, contact, held) : deliver(jid, contact, bubbles, files))
+        .catch((e) => say(`ERROR deliver · ${contact.name}\n${e.message}`)), msUntilOpening());
+      return false;
     }
-    if (!(await sendBubbles(jid, bubbles))) return;
+    if (!(await sendBubbles(jid, bubbles, held))) return false;
     for (const f of files) await sendFile(jid, contact, f);
+    return true;
   }
 
   return { handleMessage, processQueue, restorePending, sendManual, sendManualSticker, askContact, say, catchUpArchive, simActive: () => sim.active(),

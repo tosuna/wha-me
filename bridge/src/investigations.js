@@ -27,9 +27,18 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
   let next = 0;
   const noun = (i) => (i.work ? 'trabajo' : 'investigación');
 
+  async function releaseFallback(i) {
+    if (!i.work) return;
+    try {
+      await onWorkFailed(i);
+    } catch (e) {
+      log(`trabajo ${i.n} (${i.contact.name}): no se pudo enviar el acuse pendiente: ${firstLine(e)}`);
+    }
+  }
+
   async function waitForAws(i, line) {
     i.state = 'pending-credential';
-    if (i.work) await onWorkFailed(i);
+    await releaseFallback(i);
     notify({ title: 'wha-me', message: `AWS vencido: ${noun(i)} en espera`, key: 'investigation-aws' });
     await say(`${noun(i).toUpperCase()} en espera · ${i.contact.name}: la sesión de AWS se venció o no responde (${line}). Corre \`aws login\` en la Mac y manda /investigar ${i.n} para reintentar.`);
   }
@@ -64,7 +73,7 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
       t.decision({ error: e });
       run.fail(e);
       i.state = 'failed';
-      if (i.work) await onWorkFailed(i);
+      await releaseFallback(i);
       return say(`${noun(i).toUpperCase()} ${n} falló · ${contact.name}: ${e.message}. Manda /investigar ${n} para reintentar.`);
     }
     t.decision(out);
