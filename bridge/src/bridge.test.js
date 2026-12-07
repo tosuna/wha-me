@@ -2210,6 +2210,18 @@ test('askContact: a normal reply run carrying Alex\'s note, through act() (sent 
   assert.equal('note' in s.calls.reply[1], false);
 });
 
+test('askContact: the note\'s reply runs even when everything the contact wrote is already answered', async () => {
+  const s = withRequests({ state: { shadow: false }, reply: { bubbles: ['oye, cuantos registros son?'], handoff: null, implement: null } });
+  await s.msg(BEA, 'hola');
+  await s.advance(DELAY);
+  assert.deepEqual(s.toContact(BEA), ['oye, cuantos registros son?']);
+  s.bridge.askContact(BEA, 'pregunta cuantos registros al mes');
+  await s.advance(0);
+  await s.advance(DELAY * 10);
+  assert.equal(s.calls.reply.length, 2);
+  assert.equal(s.calls.reply[1].note, 'pregunta cuantos registros al mes');
+});
+
 test('askContact honors shadow (draft to self-chat only) and the secret guard', async () => {
   const shadow = withRequests({ reply: { bubbles: ['cuantos son?'], handoff: null, implement: null } });
   shadow.bridge.askContact(BEA, 'pregunta volumen');
@@ -2655,7 +2667,9 @@ test('work run: the contact writes while it runs -> its REPLY and proposals are 
   assert.deepEqual(s.store.getProposals(), []);
   assert.ok(s.toSelf().includes('TRABAJO 1 · Bea: llegaron mensajes nuevos mientras corría; lo relanzo con toda la conversación'), s.toSelf().join('\n---\n'));
   await s.advance(DELAY);
-  assert.equal(s.calls.reply.length, 1, 'the relaunch answers those messages: their own reply run is cancelled');
+  assert.equal(s.calls.reply.length, 1, 'the relaunch answered those messages: their reply run skips');
+  assert.equal(s.calls.work.length, 2);
+  assert.deepEqual(s.toContact(BEA), W2.bubbles);
 });
 
 test('work run: the contact writes again during the relaunch -> it goes out anyway with a notice; no third run', async () => {
@@ -2677,7 +2691,7 @@ test('work run: the contact writes again during the relaunch -> it goes out anyw
 // The reply run's ack is held, not dropped: it goes out whenever the work run will not answer.
 const LIVE_AUTO = AUTO_CONTACTS.map((c) => (c.jid === BEA ? { ...c, live: true } : c));
 
-// A reply run already asking the agent when the relaunch takes its messages: the relaunch answers them, its output is stale.
+// A reply run already asking the agent when the relaunch answers its messages: that answer stands, its output is dropped.
 test('work run: a reply run in flight when the relaunch takes its messages is discarded: nothing sent, no work run of its own', async () => {
   let first;
   let late;
@@ -2702,7 +2716,7 @@ test('work run: a reply run in flight when the relaunch takes its messages is di
   assert.equal(s.store.getHeld(BEA), undefined);
 });
 
-// The relaunch reads the chat at its launch: whatever it read there it answers, so exactly those replies are dropped.
+// The relaunch reads the chat at its launch: whatever it read there it answers, so those messages' reply run skips.
 test('work run: a message that lands during the relaunch notice is answered by the relaunch, not by a reply run and a third run', async () => {
   let first;
   let arm = false;
@@ -2748,7 +2762,8 @@ test('work run: a restart while the relaunch runs replays the pending reply; the
   assert.deepEqual(restarted.toContact(BEA), WORK_OUT.bubbles, 'the new work run answers; no held ack on top');
 });
 
-test('work run: its cleanup drops only the reply it covered; a newer message keeps its pending reply', async () => {
+// The relaunch never read it: neither held under that run nor skipped as answered.
+test('work run: a message that arrives during the relaunch gets its own reply run: not held, not skipped', async () => {
   let first;
   let second;
   const s = working({ contacts: LIVE_AUTO, work: () => (!first ? new Promise((r) => { first = r; }) : new Promise((r) => { second = r; })) });
@@ -2756,14 +2771,54 @@ test('work run: its cleanup drops only the reply it covered; a newer message kee
   await s.msg(BEA, 'mejor el 13');
   first(WORK_OUT);
   await settle();
+  await s.advance(10);
   await s.msg(BEA, 'o el 14');
-  const due = s.store.getPending()[BEA];
-  second({ ...WORK_OUT, proposals: [] });
-  await settle();
-  assert.equal(s.store.getPending()[BEA], due);
   await s.advance(DELAY);
   await settle();
-  assert.equal(s.calls.reply.length, 2, 'the newer message still gets its reply run');
+  assert.equal(s.calls.reply.length, 2);
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso'], 'its own answer, while the relaunch still runs');
+  second({ ...WORK_OUT, bubbles: ['ya con el 13'], proposals: [] });
+  await settle();
+  assert.equal(s.calls.work.length, 2, 'no work run of its own (#27)');
+  assert.deepEqual(s.toContact(BEA), ['va, lo reviso', 'ya con el 13']);
+});
+
+// The relaunch read them: it answers them, so their reply run firing meanwhile holds its ack instead of a second answer.
+test('work run: a reply run for messages the running relaunch read holds its ack; the relaunch answers once', async () => {
+  let first;
+  let second;
+  const s = working({ contacts: LIVE_AUTO, work: () => (!first ? new Promise((r) => { first = r; }) : new Promise((r) => { second = r; })) });
+  await triggered(s);
+  await s.msg(BEA, 'mejor el 13');
+  first(WORK_OUT);
+  await settle();
+  await s.advance(DELAY); // that message's reply run fires while the relaunch runs
+  await settle();
+  assert.deepEqual(s.toContact(BEA), []);
+  second({ ...WORK_OUT, bubbles: ['ya con el 13'], proposals: [] });
+  await settle();
+  assert.deepEqual(s.toContact(BEA), ['ya con el 13']);
+  assert.equal(s.store.getHeld(BEA), undefined);
+});
+
+// Durable: a reply still pending at a restart replays, and finds those messages already answered.
+test('work run: a pending reply the relaunch already answered is skipped when a restart replays it', async () => {
+  let first;
+  const W2 = { ...WORK_OUT, bubbles: ['ya con el 13'], proposals: [] };
+  const s = working({ contacts: LIVE_AUTO, work: () => (first ? W2 : new Promise((r) => { first = r; })) });
+  await triggered(s);
+  await s.msg(BEA, 'mejor el 13');
+  first(WORK_OUT);
+  await settle();
+  assert.deepEqual(s.toContact(BEA), W2.bubbles);
+  const restarted = setup({ dir: s.dir, contacts: LIVE_AUTO, reply: ACTION_REPLY, work: WORK_OUT });
+  await restarted.bridge.restorePending();
+  await restarted.advance(10 * DELAY);
+  await settle();
+  assert.ok(restarted.toSelf().includes('restored pending replies: Bea'), restarted.toSelf().join('\n---\n'));
+  assert.equal(restarted.calls.reply.length, 0);
+  assert.equal(restarted.calls.work.length, 0);
+  assert.deepEqual(restarted.toContact(BEA), []);
 });
 
 test('work run: a REPLY blocked by the secret guard releases the held ack', async () => {
@@ -2783,6 +2838,25 @@ test('work run: a REPLY withheld (the owner is in the chat) clears the held ack;
   assert.deepEqual(s.toContact(BEA), []);
   assert.equal(s.store.getHeld(BEA), undefined);
   assert.ok(s.toSelf().some((m) => m.startsWith('[no enviado')), s.toSelf().join('\n---\n'));
+});
+
+test('work run: a withheld REPLY clears only the ack it held; a newer one survives', async () => {
+  let first;
+  let arm = true;
+  const s = working({
+    contacts: LIVE_AUTO,
+    work: () => new Promise((r) => { first = r; }),
+    wa: { sendText: async (jid, text) => {
+      if (arm && jid === SELF && text.startsWith('[no enviado')) { arm = false; s.store.setHeld(BEA, ['nuevo']); }
+      s.log.push(['send', jid, text]);
+      return `B${s.log.length}`;
+    } },
+  });
+  await triggered(s);
+  s.store.setLastManualFromMeAt(BEA, s.now());
+  first({ ...WORK_OUT, proposals: [] });
+  await settle();
+  assert.deepEqual(s.store.getHeld(BEA)?.bubbles, ['nuevo']);
 });
 
 test('work run: an APPROVE vetoed by a blocking handoff does not bring the ack back; only the work run answers', async () => {
@@ -2846,6 +2920,7 @@ test('work run: a run active at decision time that ends while the reply run acts
 // The batch's pending reply re-runs after a restart: releasing its held ack too would answer the batch twice.
 test('restorePending: a chat whose reply is still pending drops its held ack; the re-run reply answers', async () => {
   const s = setup({ state: { shadow: false } });
+  s.store.appendTranscript(BEA, { author: 'CONTACTO', text: 'no carga', at: s.now() }); // the batch that pending reply answers
   s.store.setHeld(BEA, ['acuse']);
   s.store.setPending(BEA, s.now());
   await s.bridge.restorePending();

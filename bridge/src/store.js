@@ -21,6 +21,7 @@ export function createStore(dir, { initialState }) {
   data.handoffs ??= {};
   data.proposals ??= []; // work-run proposals (investigations.js), never pruned: one per action an autonomous contact needs
   data.held ??= {}; // jid -> { bubbles, at }: a reply run's ack held while a work run answers (bridge.js act, delegated)
+  data.answered ??= {}; // jid -> ms: the newest contact message a delivered answer covered (bridge.js reply guard)
   const sent = new Set(data.sentIds);
 
   function save() {
@@ -69,6 +70,8 @@ export function createStore(dir, { initialState }) {
     setHeld(jid, bubbles, at = Date.now()) { data.held[jid] = { bubbles, at }; save(); },
     // held: clear only that entry; one set since then belongs to a newer batch.
     clearHeld(jid, held) { if (data.held[jid] && (!held || data.held[jid] === held)) { delete data.held[jid]; save(); } },
+    getAnswered: (jid) => data.answered[jid] ?? 0,
+    setAnswered(jid, ms) { if (ms > (data.answered[jid] ?? 0)) { data.answered[jid] = ms; save(); } }, // only forward
     getProposals: () => data.proposals,
     // -> the stored proposal, with id = the next number (1, 2, ...).
     addProposal(p) {

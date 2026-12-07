@@ -21,23 +21,20 @@ export const awsPreflight = () => promisify(nodeExecFile)('aws', ['sts', 'get-ca
 // transcriptOf(jid): the chat as it is now, read at each launch: it then holds the bubbles the reply run just sent.
 // parse(text, { propose }): propose for work runs. onWork({ n, jid, contact }, out, run): a finished work run's output (bridge.js).
 // onWorkFailed({ n, jid, contact }): a work run that failed or waits for AWS: it will not answer the contact (bridge.js).
-// askedOf(jid): the chat's count of messages that schedule a reply; cancelReply(jid): stops its scheduled reply and discards one
-// in flight -> settle(), which drops that reply's pending entry once the run has handled the batch (bridge.js).
-export function createInvestigations({ agent, parse, say, notify, trace, runLog, send, paused, hasInfra, transcriptOf, preflight = awsPreflight, log, onWork, onWorkFailed, askedOf, cancelReply }) {
+// askedOf(jid) / askedAt(jid): the chat's count of messages that schedule a reply, and when the newest came in (bridge.js).
+export function createInvestigations({ agent, parse, say, notify, trace, runLog, send, paused, hasInfra, transcriptOf, preflight = awsPreflight, log, onWork, onWorkFailed, askedOf, askedAt }) {
   // ponytail: in memory, numbered per process; a restart loses open drafts (the owner answers by hand). Persist if that matters.
-  const open = new Map(); // n -> { n, jid, contact, handoff, health, topics, work, state, bubbles, relaunched, previous }
+  const open = new Map(); // n -> { n, jid, contact, handoff, health, topics, work, state, bubbles, relaunched, previous, covers }
   let next = 0;
   const noun = (i) => (i.work ? 'trabajo' : 'investigación');
 
-  // A work run that will not answer: the held ack goes out, and the batch it took is settled.
+  // A work run that will not answer: the held ack goes out.
   async function releaseFallback(i) {
     if (!i.work) return;
     try {
       await onWorkFailed(i);
     } catch (e) {
       log(`trabajo ${i.n} (${i.contact.name}): no se pudo enviar el acuse pendiente: ${firstLine(e)}`);
-    } finally {
-      i.settle?.();
     }
   }
 
@@ -71,7 +68,7 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
     let r;
     let out;
     const mark = askedOf(jid); // read with the transcript: a later message is one this run never saw
-    if (i.work) i.settle = cancelReply(jid); // the replies of exactly the messages in that transcript: this run answers them
+    i.covers = askedAt(jid); // the newest message it reads: what its REPLY answers (bridge.js answered mark)
     try {
       const onEvent = (e) => { t.event(e); run.event(e); };
       r = await agent[i.work ? 'runWork' : 'runInvestigation']({ contact, transcript: transcriptOf(jid), health: i.health, topics: i.topics, handoff: i.handoff, onEvent, ...(i.noInfra && { infra: false }), ...(i.previous && { previous: i.previous }) });
@@ -87,8 +84,8 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
     const evidence = out.handoff?.fields?.evidence ?? '';
     const expired = evidence.match(/CREDENCIAL_VENCIDA:[^\n]*/);
     if (i.work && !expired) {
-      // The contact wrote while it ran: its REPLY ignores them. Once, it runs again on the whole chat (its launch takes over
-      // those messages' replies) with this output as a head start; a second time it goes out anyway.
+      // The contact wrote while it ran: its REPLY ignores them. Once, it runs again on the whole chat with this output as a
+      // head start; a second time it goes out anyway.
       if (askedOf(jid) !== mark) {
         if (!i.relaunched) {
           run.finish({ result: r.result, decision: out, outcome: 'stale' });
@@ -99,7 +96,7 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
         await say(`TRABAJO ${n} · ${contact.name}: llegaron mensajes nuevos también durante el relanzamiento; mando su respuesta de todos modos`);
       }
       open.delete(n);
-      return onWork(i, out, run).finally(() => { i.settle?.(); run.finish({ result: r.result, decision: out, outcome: 'work' }); });
+      return onWork(i, out, run).finally(() => run.finish({ result: r.result, decision: out, outcome: 'work' }));
     }
     run.finish({ result: r.result, decision: out, outcome: expired ? 'credential' : out.bubbles.length ? 'draft' : 'no_draft' });
     if (expired) return waitForAws(i, expired[0]);
@@ -119,10 +116,11 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
   return {
     // Before acting on a reply run, decided once: delegated = maybeStart will launch a work run, whose REPLY answers the
     // contact; busy = the run active for a work-trigger handoff, which keeps this batch off a work run even if it ends first.
-    // A busy run relaunches on new messages (launch), so it answers this batch too: delegated either way.
-    planWork({ jid, contact, handoff }) {
+    // Delegated while busy only if that run answers these messages (covers: the newest one): it read them, or it can still
+    // relaunch with them. A relaunch never relaunches again, so messages it did not read get the reply run's own answer.
+    planWork({ jid, contact, handoff, covers }) {
       const busy = (isWork(contact, handoff) && runningIn(jid)) || null;
-      return { delegated: isWork(contact, handoff), busy };
+      return { delegated: isWork(contact, handoff) && (!busy || !busy.relaunched || covers <= busy.covers), busy };
     },
     // A run still working in the chat: it will answer (or release the held ack if it cannot).
     isRunning: (jid) => !!runningIn(jid),
