@@ -21,19 +21,23 @@ export const awsPreflight = () => promisify(nodeExecFile)('aws', ['sts', 'get-ca
 // transcriptOf(jid): the chat as it is now, read at each launch: it then holds the bubbles the reply run just sent.
 // parse(text, { propose }): propose for work runs. onWork({ n, jid, contact }, out, run): a finished work run's output (bridge.js).
 // onWorkFailed({ n, jid, contact }): a work run that failed or waits for AWS: it will not answer the contact (bridge.js).
-// askedOf(jid): the chat's count of messages that schedule a reply; cancelReply(jid): drops its scheduled reply (bridge.js).
+// askedOf(jid): the chat's count of messages that schedule a reply; cancelReply(jid): stops its scheduled reply and discards one
+// in flight -> settle(), which drops that reply's pending entry once the run has handled the batch (bridge.js).
 export function createInvestigations({ agent, parse, say, notify, trace, runLog, send, paused, hasInfra, transcriptOf, preflight = awsPreflight, log, onWork, onWorkFailed, askedOf, cancelReply }) {
   // ponytail: in memory, numbered per process; a restart loses open drafts (the owner answers by hand). Persist if that matters.
   const open = new Map(); // n -> { n, jid, contact, handoff, health, topics, work, state, bubbles, relaunched, previous }
   let next = 0;
   const noun = (i) => (i.work ? 'trabajo' : 'investigación');
 
+  // A work run that will not answer: the held ack goes out, and the batch it took is settled.
   async function releaseFallback(i) {
     if (!i.work) return;
     try {
       await onWorkFailed(i);
     } catch (e) {
       log(`trabajo ${i.n} (${i.contact.name}): no se pudo enviar el acuse pendiente: ${firstLine(e)}`);
+    } finally {
+      i.settle?.();
     }
   }
 
@@ -67,6 +71,7 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
     let r;
     let out;
     const mark = askedOf(jid); // read with the transcript: a later message is one this run never saw
+    if (i.work) i.settle = cancelReply(jid); // the replies of exactly the messages in that transcript: this run answers them
     try {
       const onEvent = (e) => { t.event(e); run.event(e); };
       r = await agent[i.work ? 'runWork' : 'runInvestigation']({ contact, transcript: transcriptOf(jid), health: i.health, topics: i.topics, handoff: i.handoff, onEvent, ...(i.noInfra && { infra: false }), ...(i.previous && { previous: i.previous }) });
@@ -82,20 +87,19 @@ export function createInvestigations({ agent, parse, say, notify, trace, runLog,
     const evidence = out.handoff?.fields?.evidence ?? '';
     const expired = evidence.match(/CREDENCIAL_VENCIDA:[^\n]*/);
     if (i.work && !expired) {
-      // The contact wrote while it ran: its REPLY ignores them. Once, it runs again on the whole chat (it answers those
-      // messages, so their own reply run is dropped) with this output as a head start; a second time it goes out anyway.
+      // The contact wrote while it ran: its REPLY ignores them. Once, it runs again on the whole chat (its launch takes over
+      // those messages' replies) with this output as a head start; a second time it goes out anyway.
       if (askedOf(jid) !== mark) {
         if (!i.relaunched) {
           run.finish({ result: r.result, decision: out, outcome: 'stale' });
           Object.assign(i, { relaunched: true, previous: { reply: out.bubbles.join('\n'), evidence } });
-          cancelReply(jid);
           await say(`TRABAJO ${n} · ${contact.name}: llegaron mensajes nuevos mientras corría; lo relanzo con toda la conversación`);
           return launch(i);
         }
         await say(`TRABAJO ${n} · ${contact.name}: llegaron mensajes nuevos también durante el relanzamiento; mando su respuesta de todos modos`);
       }
       open.delete(n);
-      return onWork(i, out, run).finally(() => run.finish({ result: r.result, decision: out, outcome: 'work' }));
+      return onWork(i, out, run).finally(() => { i.settle?.(); run.finish({ result: r.result, decision: out, outcome: 'work' }); });
     }
     run.finish({ result: r.result, decision: out, outcome: expired ? 'credential' : out.bubbles.length ? 'draft' : 'no_draft' });
     if (expired) return waitForAws(i, expired[0]);

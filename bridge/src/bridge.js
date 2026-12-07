@@ -204,12 +204,21 @@ export function createBridge({
     profile, contacts, agent, health, parse: (text) => core.parseAgentOutput(text, { idPattern: actions.idPattern }), parseJob: core.parseJobOutput, say, recall: (c, text) => recallTopics(c.jid, c.name, text), trace, runLog,
     now: () => clock.now().getTime(), isLocked: () => store.getState().locked, root: workspace?.root,
   });
+  const replyCancels = new Map(); // jid -> cancelReply calls: a reply run in flight across one is stale (reply, fire)
   const investigations = createInvestigations({
     agent, parse: (text, opts) => core.parseAgentOutput(text, { idPattern: actions.idPattern, ...opts }), say, notify, trace, runLog,
     send: (jid, bubbles) => sendBubbles(jid, bubbles), paused: () => !!store.getState().paused, hasInfra, transcriptOf: (jid) => store.getTranscript(jid), preflight, log, onWork: (i, out, run) => workDone(i, out, run),
     onWorkFailed: (i) => releaseHeld(i.jid, i.contact),
     askedOf: (jid) => asked.get(jid) ?? 0,
-    cancelReply: (jid) => { debouncer.cancel(jid); store.clearPending(jid); },
+    // Stops only the timer: the pending entry stays on disk until the run settles, so a restart still replays the batch.
+    cancelReply: (jid) => {
+      debouncer.cancel(jid);
+      replyCancels.set(jid, (replyCancels.get(jid) ?? 0) + 1);
+      const due = store.getPending()[jid];
+      const mark = asked.get(jid) ?? 0;
+      // A newer message's reply survives (a new due, or the same ms: asked moved too).
+      return () => { if (due !== undefined && store.getPending()[jid] === due && (asked.get(jid) ?? 0) === mark) store.clearPending(jid); };
+    },
   });
   const contactOf = (jid) => core.lookupContact(contacts, jid);
   const memoryChatOf = (jid) => (contactOf(jid) ? null : core.lookupContact(memoryChats.list(), jid)); // contacts.json wins
@@ -445,13 +454,15 @@ export function createBridge({
 
   async function fire(jid) {
     const due = store.getPending()[jid];
+    const cancels0 = replyCancels.get(jid) ?? 0;
     try {
       await reply(jid);
     } catch (e) {
       await say(`ERROR reply · ${contactOf(jid)?.name ?? jid}\n${e.message}`);
     } finally {
-      // Cleared only after the run, so a crash mid-run is restored on restart; a reschedule meanwhile keeps its new due.
-      if (store.getPending()[jid] === due) store.clearPending(jid);
+      // Cleared only after the run, so a crash mid-run is restored on restart; a reschedule meanwhile keeps its new due, and
+      // a work run that took this batch meanwhile (cancelReply) keeps it until it settles.
+      if (store.getPending()[jid] === due && (replyCancels.get(jid) ?? 0) === cancels0) store.clearPending(jid);
     }
   }
 
@@ -501,6 +512,7 @@ export function createBridge({
     const persona = isPersona(contact);
     const spoke0 = spoke.get(jid) ?? 0;
     const asked0 = asked.get(jid) ?? 0;
+    const cancels0 = replyCancels.get(jid) ?? 0;
     let out;
     let raw;
     let t;
@@ -538,9 +550,10 @@ export function createBridge({
       busy.delete(jid);
     }
     t.decision(out);
-    // New messages arrived mid-run and a later run is scheduled with all of them: this run's output is stale.
-    // (the owner writing after them cleared that run, so the draft still goes out as [descartado] below.)
-    if ((asked.get(jid) ?? 0) !== asked0 && store.getPending()[jid] !== undefined) {
+    // New messages arrived mid-run and a later run is scheduled with all of them, or a work run took this batch
+    // (cancelReply): this run's output is stale. (the owner writing after them cleared that run, so the draft still goes
+    // out as [descartado] below.)
+    if ((replyCancels.get(jid) ?? 0) !== cancels0 || ((asked.get(jid) ?? 0) !== asked0 && store.getPending()[jid] !== undefined)) {
       log(`[${label}] superseded: llegaron mensajes nuevos durante la corrida`);
       run.finish({ result: raw, decision: out, outcome: 'superseded' });
       return;
@@ -679,12 +692,16 @@ export function createBridge({
     }
     try {
       // A delivered REPLY replaces the held ack; an empty REPLY releases it.
-      if (!bubbles.length) await say(`TRABAJO ${n} · ${contact.name}: terminó sin respuesta para el contacto${(await releaseHeld(jid, contact)) ? '; le mandé el acuse pendiente' : ''}`);
+      if (!bubbles.length) await say(`TRABAJO ${n} · ${contact.name}: terminó sin respuesta para el contacto${(await releaseHeld(jid, contact)) === 'sent' ? '; le mandé el acuse pendiente' : ''}`);
       if (shadow) {
         if (bubbles.length) store.clearHeld(jid);
         if (bubbles.length || handoff) await say(fmtDraft('sombra', jid, contact, { bubbles, handoff, implement: null }));
       } else {
-        await deliver(jid, contact, bubbles);
+        // Its REPLY did not reach the contact: blocked -> the held ack (through the same guard) answers instead; withheld ->
+        // nothing may reach them, that ack included; deferred -> kept, the opening's send clears it.
+        const sent = await deliver(jid, contact, bubbles);
+        if (sent === 'blocked') await releaseHeld(jid, contact);
+        else if (sent === 'withheld') store.clearHeld(jid);
         if (handoff) await say(fmtHandoff(jid, contact, handoff));
       }
     } catch (e) {
@@ -955,8 +972,8 @@ export function createBridge({
     if (ok) await deliver(job.jid, contact, bubbles);
   }
 
-  // The stored entry's identity lets a deferred release detect cancellation or replacement.
-  // Returns true only when the acknowledgement is sent now.
+  // The stored entry's identity lets a deferred release detect cancellation or replacement. -> deliver()'s status, or
+  // false when there is nothing (left) to release.
   async function releaseHeld(jid, contact, held = store.getHeld(jid)) {
     if (!held || store.getHeld(jid) !== held || releasingHeld.has(held)) return false;
     releasingHeld.add(held);
@@ -968,24 +985,26 @@ export function createBridge({
   }
 
   // files: an execution's outbox files ({ path, name, mimetype }), sent after the bubbles (none if those were blocked).
+  // -> 'sent' | 'deferred' (to the next opening) | 'withheld' (shadow, paused, owner active: a draft to the owner) |
+  // 'blocked' (secret guard) | 'canceled' (the held ack was replaced meanwhile) | null (nothing to deliver).
   async function deliver(jid, contact, bubbles, files = [], held) {
-    if (!bubbles?.length && !files.length) return false;
+    if (!bubbles?.length && !files.length) return null;
     const st = store.getState();
     // Held for the owner to send themselves; ownerActive = they are handling the chat right now.
     const shadow = shadowFor(jid);
     if (shadow || st.paused || ownerActive(jid)) {
       if (shadow && held) store.clearHeld(jid);
       await say([`[no enviado · ${via(jid)}] → ${contact.name}:`, ...bubbles, ...(files.length ? [`Archivos: ${files.map((f) => f.path).join(', ')}`] : [])].join('\n\n'));
-      return false;
+      return 'withheld';
     }
     if (!inHours(jid)) {
       clock.setTimer(() => (held ? releaseHeld(jid, contact, held) : deliver(jid, contact, bubbles, files))
         .catch((e) => say(`ERROR deliver · ${contact.name}\n${e.message}`)), msUntilOpening());
-      return false;
+      return 'deferred';
     }
-    if (!(await sendBubbles(jid, bubbles, held))) return false;
+    if (!(await sendBubbles(jid, bubbles, held))) return held && store.getHeld(jid) !== held ? 'canceled' : 'blocked';
     for (const f of files) await sendFile(jid, contact, f);
-    return true;
+    return 'sent';
   }
 
   return { handleMessage, processQueue, restorePending, sendManual, sendManualSticker, askContact, say, catchUpArchive, simActive: () => sim.active(),
