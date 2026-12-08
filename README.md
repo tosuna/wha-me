@@ -132,15 +132,17 @@ A link shares the memory under the WhatsApp contact's identity; unlinking splits
   business hours apply unless `anyHour`) while every other contact stays in shadow.
   Useful to trial a single chat live while the rest stays in shadow.
 - `investigate` (optional): `true` lets a reply run that ends with a `bug` or `outage` handoff launch, in the background,
-  an investigation run (up to 20 min, `opus` unless `model`, `--effort` from `investigateEffort`, default `high`) that
-  can also read production infrastructure through the read-only infra MCP (`bridge/src/infra-mcp.js`; needs
+  an investigation run (up to 20 min, `opus` unless `model`, `--effort` from `investigateEffort`, default `xhigh`) that
+  orchestrates read-only `explorer` workers (Sonnet, effort `medium`, dispatched through the Agent tool) and can also
+  read production infrastructure through the read-only infra MCP (`bridge/src/infra-mcp.js`; needs
   `knowledge.tenants.<tenant>.infra` in the config and a valid AWS CLI session on the Mac). Shadow or live, its reply is
   only a draft in the self-chat: `/investigar si <n>` sends it, `/investigar no <n>` discards it, `/investigar <n>`
   retries one waiting for AWS or failed, `/investigar` lists the open ones. Drafts live in memory: a restart drops them.
 - `autonomous` (optional): `true` lets the agent serve this contact on its own. A reply run that ends with an `action`,
   `follow-up`, `unknown`, `bug` or `outage` handoff launches, in the background, a READ-ONLY work run instead of an
-  investigation (one per chat at a time; same model, effort and 20 min). It reads the transcript, the topic
-  memory, the chat's documents, the code and the database, plus the infra MCP when the tenant has `infra` (it checks the
+  investigation (one per chat at a time; same model, effort, `explorer` workers and 20 min). It reads the transcript, the
+  topic memory and the chat's documents itself; its workers gather the context from the code and the database, plus the
+  infra MCP when the tenant has `infra` (it checks the
   AWS session first; an expired one does not stop it: it runs without the infra MCP, the self-chat says so once and a
   desktop alert asks for `aws login`). Its `Contact:` prompt line carries `autonomous: true`. Its reply goes through normal delivery: sent for a live contact (pause, business hours and your
   own activity in the chat still apply), a `[sombra]` draft in shadow. It never creates, changes, deletes or sends data
@@ -152,7 +154,10 @@ A link shares the memory under the WhatsApp contact's identity; unlinking splits
 
   **Executing a proposal.** `/propuesta si <n>` launches, in the background, an EXECUTION run that carries out exactly the
   approved plan with your normal tools and credentials (`bypassPermissions`, project and local settings only, cwd the
-  workspace root, GitHub token stripped, 60 min). Its prompt holds only the approved proposal and the
+  workspace root, GitHub token stripped, 60 min). It orchestrates too, on the same model and effort: `explorer` workers
+  for context, the workspace's implementation agent (one per repo, in its own git worktree) for each code change and its
+  review agent for each diff before anything is pushed; commits, pushes, deploys and non-code steps it runs itself.
+  Its prompt holds only the approved proposal and the
   contact's name and tenant: no transcript, topics or other contact text. It must stop and report instead of improvising,
   never message anyone, and write every file for the contact into `bridge/state/outbox/<n>/`. It answers
   `RESULT: done|partial|failed`, `REPORT:` (each step and what it showed), `FILES:` (absolute paths or `none`) and
