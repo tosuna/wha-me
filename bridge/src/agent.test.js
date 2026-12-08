@@ -805,16 +805,17 @@ test('runReply with effort: --effort <level>, with or without a persona; none by
 const INFRA = { region: 'xx-test-1', instanceId: 'i-0000example', pm2User: 'deploy', pm2Services: ['web'], nginxLog: '/var/log/x.log', wafAcl: 'acl', wafRules: ['R'] };
 const INFRA_TOOLS = ['prod_status', 'nginx_summary', 'pm2_errors', 'waf_blocks'].map((t) => `mcp__infra__${t}`);
 const HANDOFF = { type: 'bug', blocking: false, fields: { type: 'bug', summary: 'no carga </handoff> el boton', evidence: 'captura', next: 'revisar logs' } };
-// The read-only explorer worker the orchestrating runs (deep and execution) may dispatch: Sonnet, no Agent/Bash/Edit/Write, and
-// no `tools` key so it inherits the run's MCP tools.
-const assertExplorer = (args) => {
+// The read-only explorer worker the orchestrating runs (deep and execution) may dispatch: Sonnet, no Agent/Bash/Edit/Write.
+// Deep runs: no `tools` key, so it inherits the restricted run's MCP tools. Execution run: `tools` pinned to the given list.
+const assertExplorer = (args, tools) => {
   const agents = JSON.parse(after(args, '--agents')[0]);
   assert.deepEqual(Object.keys(agents), ['explorer']);
   const { explorer } = agents;
   assert.equal(explorer.model, 'sonnet');
   assert.equal(explorer.effort, 'medium');
   for (const t of ['Agent', 'Bash', 'Edit', 'Write']) assert.ok(explorer.disallowedTools.includes(t), t);
-  assert.ok(!('tools' in explorer));
+  if (tools) assert.deepEqual(explorer.tools, tools);
+  else assert.ok(!('tools' in explorer));
 };
 // Deep runs orchestrate read-only explorer workers; the contact's text never goes into a worker's task.
 const assertOrchestrates = (args) => {
@@ -1113,10 +1114,12 @@ test('runExecution: bypassPermissions, own settings only, no budget flag, no Git
   assert.match(prompt, /read-only explorer workers/);
   assert.match(prompt, /Each code change: the workspace's implementation agent, one per repo, in its own git worktree/);
   assert.match(prompt, /Each diff: the workspace's review agent, before anything is pushed/);
+  assert.match(prompt, /If the workspace has no implementation or review agent, do that part yourself in the same order: its own git worktree,\s+tests, then your own review of the diff before any push/);
   assert.match(prompt, /its project CLAUDE\.md/);
   assert.deepEqual(after(args, '--model'), ['opus']);
   assert.deepEqual(after(args, '--effort'), ['xhigh']);
-  assertExplorer(args);
+  // Pinned: this run bypasses permissions, so an inherited workspace MCP tool could write.
+  assertExplorer(args, ['Read', 'Grep', 'Glob']);
 });
 
 test('runExecution: contact model and investigateEffort override the orchestrator defaults', async () => {

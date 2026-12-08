@@ -155,8 +155,10 @@ A link shares the memory under the WhatsApp contact's identity; unlinking splits
   **Executing a proposal.** `/propuesta si <n>` launches, in the background, an EXECUTION run that carries out exactly the
   approved plan with your normal tools and credentials (`bypassPermissions`, project and local settings only, cwd the
   workspace root, GitHub token stripped, 60 min). It orchestrates too, on the same model and effort: `explorer` workers
-  for context, the workspace's implementation agent (one per repo, in its own git worktree) for each code change and its
-  review agent for each diff before anything is pushed; commits, pushes, deploys and non-code steps it runs itself.
+  for context (pinned here to Read, Grep and Glob, no MCP, since the run bypasses permissions), the workspace's
+  implementation agent (one per repo, in its own git worktree) for each code change and its review agent for each diff
+  before anything is pushed (it does that part itself, in the same order, when the workspace has no such agent); commits,
+  pushes, deploys and non-code steps it runs itself.
   Its prompt holds only the approved proposal and the
   contact's name and tenant: no transcript, topics or other contact text. It must stop and report instead of improvising,
   never message anyone, and write every file for the contact into `bridge/state/outbox/<n>/`. It answers

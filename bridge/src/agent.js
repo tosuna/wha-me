@@ -78,11 +78,12 @@ const replyArgs = (workspace, tenant, skillDir, guard, tools = 'Read,Grep,Glob')
   '--thinking-display', 'summarized',
 ];
 
-// The read-only worker the orchestrating runs (investigation, work, execution) dispatch through the Agent tool. `tools` is
-// omitted on purpose: the worker inherits the run's tools, MCP included (codegraph, the tenant's DB, infra), minus these.
+// The read-only worker the orchestrating runs (investigation, work, execution) dispatch through the Agent tool. The deep runs
+// omit `tools` on purpose: the worker inherits the run's tools, MCP included (codegraph, the tenant's DB, infra), minus these.
 // Verified on claude 2.1.334 under the deep runs' --restricted --tools Read,Grep,Glob,Agent: it resolves to Sonnet, gets
-// only Read/Grep/Glob plus the MCP tools, and the run's Read denies (.env) still apply.
-const EXPLORER_AGENTS = JSON.stringify({
+// only Read/Grep/Glob plus the MCP tools, and the run's Read denies (.env) still apply. The execution run pins `tools` to
+// Read/Grep/Glob: it bypasses permissions, so an inherited workspace MCP tool could write.
+const explorerAgents = (tools) => JSON.stringify({
   explorer: {
     description: 'Read-only explorer: answers one self-contained question about code, data or infrastructure, with evidence.',
     prompt: [
@@ -94,12 +95,13 @@ const EXPLORER_AGENTS = JSON.stringify({
     disallowedTools: ['Agent', 'Bash', 'Edit', 'Write', 'NotebookEdit', 'PowerShell'],
     model: 'sonnet',
     effort: 'medium',
+    ...(tools && { tools }),
   },
 });
 // The orchestrator's model and effort (deep and execution runs; a contact's model / investigateEffort override them) and
-// its explorer workers.
-const orchestratorArgs = (contact) => [
-  '--model', contact.model ?? 'opus', '--effort', contact.investigateEffort ?? 'xhigh', '--agents', EXPLORER_AGENTS,
+// its explorer workers (explorerTools: see explorerAgents).
+const orchestratorArgs = (contact, explorerTools) => [
+  '--model', contact.model ?? 'opus', '--effort', contact.investigateEffort ?? 'xhigh', '--agents', explorerAgents(explorerTools),
 ];
 
 // Jobs and pipeline steps skip the owner's user settings (their hooks, personal agents and plugins) but keep the
@@ -367,6 +369,8 @@ const executionPrompt = (contact, p, outbox) => [
   '- Each code change: the workspace\'s implementation agent, one per repo, in its own git worktree, with a self-contained spec,',
   '  following the workspace\'s own playbook (its project CLAUDE.md and what it points to).',
   '- Each diff: the workspace\'s review agent, before anything is pushed.',
+  '- If the workspace has no implementation or review agent, do that part yourself in the same order: its own git worktree,',
+  '  tests, then your own review of the diff before any push.',
   '- Commits, pushes, deploys, verification and non-code steps (queries, exports, files for the contact) you run yourself.',
   'Rules:',
   '- If a step cannot be done as written, or needs anything outside the plan, stop and report it; do not improvise.',
@@ -626,7 +630,7 @@ export function createAgent({
     // model, effort and explorer workers) and delegates code changes and reviews to the workspace's own agents. Resolves the result text.
     runExecution({ contact, proposal, outbox, onEvent, signal }) {
       const { GH_TOKEN, GITHUB_TOKEN, ...env } = process.env;
-      const args = ['--permission-mode', 'bypassPermissions', '--thinking-display', 'summarized', ...OWN_SETTINGS_ONLY, '--add-dir', outbox, ...orchestratorArgs(contact)];
+      const args = ['--permission-mode', 'bypassPermissions', '--thinking-display', 'summarized', ...OWN_SETTINGS_ONLY, '--add-dir', outbox, ...orchestratorArgs(contact, ['Read', 'Grep', 'Glob'])];
       return run(executionPrompt(contact, proposal, outbox), args, EXECUTION_TIMEOUT, workspace.root, env, replyOut(onEvent), signal).then((t) => t.result);
     },
     // The real job run, sandboxed and without credentials; resolves the parsed trace (see parseStreamJson).
