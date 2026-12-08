@@ -143,3 +143,18 @@ test('reply run: a tenant\'s knowledge MCP servers, tools and hints plug in for 
   const other = await replyRun({ ...k, tenants: { acme: k.tenants.demo } });
   assert.deepEqual(Object.keys(other.mcp.mcpServers), ['codegraph']);
 });
+
+test('work and execution runs: the orchestration rules name nothing of the example workspace', async () => {
+  const calls = [];
+  const spawn = (cmd, args) => {
+    calls.push(args);
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill() {} });
+    setImmediate(() => { child.stdout.emit('data', `${JSON.stringify({ type: 'result', result: 'ok', is_error: false })}\n`); child.emit('close', 0); });
+    return child;
+  };
+  const agent = createAgent({ ...other, spawn });
+  const contact = { name: 'P', tenant: 'zeta' };
+  await agent.runWork({ contact, transcript: [], health: [], topics: [], handoff: { type: 'action', fields: {} } });
+  await agent.runExecution({ contact, proposal: { what: 'w', why: 'y', steps: 's', message: 'm' }, outbox: '/tmp/o' });
+  for (const args of calls) assert.deepEqual(foreignValues(args[1].replaceAll(skillDir(other.profile), ''), other), []);
+});
