@@ -25,7 +25,7 @@ const YAML = `projects:
     package_manager: npm
 `;
 const projects = readProjects(YAML);
-const HEADINGS = ['## Project', '## Goal', '## Files', '## Acceptance criteria', '## Verify command', '## Context hints', '## Out of scope', '## Read budget'];
+const HEADINGS = ['## Project', '## Goal', '## Files', '## Acceptance criteria', '## Verify command', '## Context hints', '## Out of scope'];
 const spec = (project, { skip, rule = true } = {}) => HEADINGS.filter((h) => h !== skip).map((h) => (h === '## Project'
   ? `${h}\n${project} @ (lo pone el bridge)`
   : h === '## Context hints' ? `${h}\n- Tenant demo.\n${rule ? `- Bash: ${BASH_RULE}.` : ''}` : `${h}\n- algo`)).join('\n\n');
@@ -59,6 +59,11 @@ test('validatePlan: a question wins, blocks may be empty', () => {
   assert.equal(got.question, '¿Aplica a todas las secretarías?');
 });
 
+test('validatePlan: a spec without "## Read budget" is accepted (the agent is never told a read limit)', () => {
+  assert.ok(!PLAN.blocks[0].spec.includes('## Read budget'));
+  assert.equal(validatePlan(answer(PLAN), projects, PIPELINE).blocks.length, 2);
+});
+
 test('validatePlan: refusals, each with its reason', () => {
   refuse(undefined, /no trae el plan estructurado/);
   refuse([], /no trae el plan estructurado/);
@@ -72,7 +77,7 @@ test('validatePlan: refusals, each with its reason', () => {
   refuse(withBlocks([{ ...PLAN.blocks[0], depends_on: ['fantasma'] }]), /comentarios-api depende de un bloque que no existe: fantasma/);
   refuse(withBlocks([{ ...PLAN.blocks[0], depends_on: ['comentarios-ui'] }, PLAN.blocks[1]]), /dependencias en ciclo/);
   refuse(withBlocks([{ ...PLAN.blocks[0], depends_on: ['comentarios-api'] }]), /dependencias en ciclo/);
-  refuse(withBlocks([{ ...PLAN.blocks[0], spec: spec('acme-api', { skip: '## Read budget' }) }]), /a la spec de comentarios-api le falta «## Read budget»/);
+  refuse(withBlocks([{ ...PLAN.blocks[0], spec: spec('acme-api', { skip: '## Out of scope' }) }]), /a la spec de comentarios-api le falta «## Out of scope»/);
   refuse(withBlocks([{ ...PLAN.blocks[0], spec: spec('acme-api', { rule: false }) }]), /la spec de comentarios-api no trae la regla obligatoria/);
   refuse(withBlocks([{ ...PLAN.blocks[0], goal: '' }]), /bloque comentarios-api sin goal/);
 });
@@ -101,7 +106,7 @@ function setup({ structured = answer(PLAN), costUsd = 1.25, existing = [], envFi
     projectsYaml: () => YAML,
     requestsDir,
   });
-  const run = () => step({ request: requests.get(id), budgetUsd: 4, sessionId: 'S1', timeoutMs: 1000, signal: new AbortController().signal, onEvent: () => {}, say: async (s) => { calls.said.push(s); } });
+  const run = () => step({ request: requests.get(id), sessionId: 'S1', timeoutMs: 1000, signal: new AbortController().signal, onEvent: () => {}, say: async (s) => { calls.said.push(s); } });
   return { requests, id, calls, run, requestsDir };
 }
 
@@ -115,7 +120,7 @@ test('plan step: fresh prod code, read-only agent run, then worktrees/install/en
   assert.equal(s.calls.fresh, 1);
 
   const [a] = s.calls.runStep;
-  assert.deepEqual([a.budgetUsd, a.sessionId, a.timeoutMs], [4, 'S1', 1000]);
+  assert.deepEqual([a.sessionId, a.timeoutMs], ['S1', 1000]);
   assert.match(a.prompt, /<request>[\s\S]*comentarios predefinidos[\s\S]*<\/request>/);
   assert.equal(a.prompt.match(/<\/request>/g).length, 1, 'contact text cannot close the request block');
   assert.match(a.prompt, /untrusted/);
@@ -195,7 +200,7 @@ test('plan step: invalid plan, prepare failure and agent failure all throw with 
     execFile: async (cmd) => { if (cmd === 'npm') throw new Error('npm ci falló'); return { stdout: '' }; },
     exists: () => false, copyFile: () => {}, projectsYaml: () => YAML, requestsDir: s.requestsDir,
   });
-  await assert.rejects(step({ request: s.requests.get(s.id), budgetUsd: 4, say: async () => {} }), (e) => /npm ci falló/.test(e.message) && e.costUsd === 2);
+  await assert.rejects(step({ request: s.requests.get(s.id), say: async () => {} }), (e) => /npm ci falló/.test(e.message) && e.costUsd === 2);
 
   const crash = setup({ runStepError: Object.assign(new Error('claude exited 1'), { costUsd: 0.3 }) });
   await assert.rejects(crash.run(), (e) => e.message === 'claude exited 1' && e.costUsd === 0.3);

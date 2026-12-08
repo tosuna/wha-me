@@ -91,7 +91,7 @@ function setup({ result = ok(), costUsd = 7.5, repos, blocks = BLOCKS, reviews =
     requests, execFile: git.execFile, projectsYaml: () => YAML, requestsDir, leaks: (t) => t.includes('ghp_'),
     gate: async ({ worktree, commands }) => { calls.gate.push({ worktree, commands }); return commands.map((cmd) => ({ cmd, code: 1, failures: [`${cmd} roto`], output: `salida de ${cmd}` })); },
   });
-  const run = () => step({ request: requests.get(id), budgetUsd: 20, sessionId: 'S1', timeoutMs: 1000, signal: new AbortController().signal, onEvent: () => {}, say: async (s) => { calls.said.push(s); } });
+  const run = () => step({ request: requests.get(id), sessionId: 'S1', timeoutMs: 1000, signal: new AbortController().signal, onEvent: () => {}, say: async (s) => { calls.said.push(s); } });
   return { requests, id, calls, git, run, step, dir };
 }
 const commits = (s) => s.git.calls.filter((c) => c.includes('commit'));
@@ -147,7 +147,7 @@ test('implement step: brief in dependency order with specs and the no-commit rul
 
   const [a] = s.calls.runStep;
   assert.equal(a.cwd, s.dir);
-  assert.deepEqual([a.budgetUsd, a.sessionId, a.timeoutMs], [20, 'S1', 1000]);
+  assert.deepEqual([a.sessionId, a.timeoutMs], ['S1', 1000]);
   assert.ok(a.prompt.indexOf('presets-api') < a.prompt.indexOf('presets-ui'), 'dependency order');
   assert.ok(a.prompt.includes(join(s.dir, 'specs', 'presets-api.md')) && a.prompt.includes(join(s.dir, 'specs', 'presets-ui.md')));
   assert.ok(a.prompt.includes(join(s.dir, 'reports', 'presets-ui.md')));

@@ -73,7 +73,7 @@ test('steps: each transition in request_events with its run; step/session/attemp
   await flush();
   const r = s.requests.get(id);
   assert.deepEqual([r.step, r.stepSession, r.stepAttempt], ['plan', 'S1', 1]);
-  assert.deepEqual([s.last().sessionId, s.last().resume, s.last().budgetUsd, s.last().timeoutMs], ['S1', undefined, 4, STEPS.planificando.timeoutMs]);
+  assert.deepEqual([s.last().sessionId, s.last().resume, s.last().timeoutMs], ['S1', undefined, STEPS.planificando.timeoutMs]);
   assert.ok(s.last().signal instanceof AbortSignal);
   assert.deepEqual(s.runs[0], { ...s.runs[0], kind: 'request-plan', mode: 'real', jid: BEA, requestId: id });
   s.last().onEvent({ kind: 'text', text: 'hola' });
@@ -130,7 +130,7 @@ test('resume: a crash mid-step re-enters the same step with its session; attempt
   assert.match(third.said[0], /^PETICIÓN #\d+ fallida · Bea: reintentos agotados/);
 });
 
-test('budget: the step gets min(step cap, remaining); exceeding the budget -> fallida presupuesto', async () => {
+test('budget: exceeding the request budget -> fallida presupuesto', async () => {
   const s = setup();
   const id = s.add('reporte de becas');
   s.pipeline.kick();
@@ -138,7 +138,6 @@ test('budget: the step gets min(step cap, remaining); exceeding the budget -> fa
   s.last().ok({ costUsd: 25 });
   await flush();
   assert.equal(s.last().step, 'implement');
-  assert.equal(s.last().budgetUsd, 5);
   s.last().ok({ costUsd: 6 });
   await flush();
   const r = s.requests.get(id);

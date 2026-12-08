@@ -139,7 +139,7 @@ export function createPreprodStep({
     });
   }
 
-  return async ({ request, budgetUsd, timeoutMs, signal, onEvent, say = async () => {} }) => {
+  return async ({ request, timeoutMs, signal, onEvent, say = async () => {} }) => {
     if (!token()) throw new Error('falta el token de GitHub (Ajustes)');
     const { plan, blocks } = requests.detail(request.id);
     const ev = (kind, text) => requests.event(request.id, { actor: 'agent:preprod', kind, text });
@@ -167,8 +167,11 @@ export function createPreprodStep({
       ready.push({ b, tip, migs, stat: await git(b.worktree, ['diff', '--stat', range], signal) });
     }
     requests.patch(request.id, { blocks }); // footprints, for other requests' clash checks
-    const clash = await clashCheck({ request, blocks, budgetUsd, timeoutMs, signal, onEvent });
+    const clash = await clashCheck({ request, blocks, timeoutMs, signal, onEvent });
     if (!clash.ok) return { hold: clash.hold, clash: true };
+    // The tech lead run's cost is already on the request (clash.js): never push once it put the request over budget.
+    const now = requests.get(request.id);
+    if (now.costUsd > now.budgetUsd) throw new Error(`presupuesto excedido en el chequeo de choques ($${now.costUsd.toFixed(2)} de $${now.budgetUsd.toFixed(2)})`);
 
     const urls = [];
     for (const { b, tip, migs, stat } of ready) {

@@ -70,7 +70,7 @@ function setup({ reviews = {}, gates = {}, diffs = {}, fixRound = false, blocks 
     requests, projectsYaml: () => YAML, requestsDir,
     gate: async ({ worktree, commands }) => { calls.gate.push({ worktree, commands }); return (gates[worktree] ?? OK_GATE)(commands); },
   });
-  const run = () => step({ request: requests.get(id), budgetUsd: 4, sessionId: 'S1', timeoutMs: 1000, signal: new AbortController().signal, onEvent: () => {}, say: async (s) => { calls.said.push(s); } });
+  const run = () => step({ request: requests.get(id), sessionId: 'S1', timeoutMs: 1000, signal: new AbortController().signal, onEvent: () => {}, say: async (s) => { calls.said.push(s); } });
   return { requests, id, calls, run, step, dir };
 }
 
@@ -85,7 +85,6 @@ test('review: all ok and nothing sensitive -> plain result (en_preprod); per blo
     assert.ok(a.args.join(' ').includes('--disallowedTools Edit,Write,NotebookEdit'));
     assert.deepEqual(a.settings.sandbox.filesystem.denyWrite, [ROOT]);
     for (const t of ['Edit', 'Write']) assert.ok(a.settings.permissions.deny.includes(`${t}(/${ROOT}/**)`), t);
-    assert.equal(a.budgetUsd, 2, 'step budget split per block');
     assert.equal(a.sessionId, undefined, 'one fresh session per reviewer run');
     for (const p of [join(s.dir, 'specs', `${b.key}.md`), join(s.dir, 'diffs', `${b.key}.diff`), join(s.dir, 'reports', `${b.key}.md`), b.worktree]) assert.ok(a.prompt.includes(p), p);
     assert.match(a.prompt, /untrusted/);
@@ -135,6 +134,13 @@ test('review: gate failures new vs the baseline are findings; pre-existing ones 
 
   const pre = setup({ gates: { [API]: gates[API] }, blocks: BLOCKS.map((b) => (b.key === 'presets-api' ? { ...b, baseline: { 'npm test': ['smoke > export filters', 'presets > lists by node'] } } : b)) });
   assert.deepEqual(await pre.run(), { costUsd: 1 });
+});
+
+test('review: a reviewer run that puts the request over budget stops the step before the next block\'s reviewer', async () => {
+  const s = setup();
+  s.requests.addCost(s.id, 29.8); // budget 30; the first reviewer's $0.50 crosses it
+  await assert.rejects(s.run(), (e) => /presupuesto excedido/.test(e.message) && e.costUsd === 0.5);
+  assert.equal(s.calls.runStep.length, 1);
 });
 
 test('parseVerdict: last json block; anything unparsable -> changes with a finding saying so', () => {

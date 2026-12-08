@@ -8,10 +8,10 @@ import { noRunLog } from './run-log.js';
 const MIN = 60 * 1000;
 // Status -> the step that runs in it. The preprod step takes the stage lock itself, only around its merge + push.
 export const STEPS = {
-  planificando: { step: 'plan', next: 'implementando', timeoutMs: 20 * MIN, capUsd: 4 },
-  implementando: { step: 'implement', next: 'en_revision', timeoutMs: 120 * MIN, capUsd: 20 },
-  en_revision: { step: 'review', next: 'en_preprod', timeoutMs: 30 * MIN, capUsd: 4 },
-  en_preprod: { step: 'preprod', next: 'listo_para_entregar', timeoutMs: 75 * MIN, capUsd: 5 },
+  planificando: { step: 'plan', next: 'implementando', timeoutMs: 20 * MIN },
+  implementando: { step: 'implement', next: 'en_revision', timeoutMs: 120 * MIN },
+  en_revision: { step: 'review', next: 'en_preprod', timeoutMs: 30 * MIN },
+  en_preprod: { step: 'preprod', next: 'listo_para_entregar', timeoutMs: 75 * MIN },
 };
 const MAX_ATTEMPTS = 2;
 // The real steps come in B8–B11; until then an approved request fails with this reason instead of hanging.
@@ -29,7 +29,7 @@ export function createStageLock() {
 }
 
 // requests: requests.js store; state(): bridge state ({paused, locked}; shadow is ignored); enabled(): PIPELINE_ENABLED
-// (settings.js); say(text): self-chat line; steps[step]({ request, budgetUsd, sessionId, resume, timeoutMs, signal, onEvent, say })
+// (settings.js); say(text): self-chat line; steps[step]({ request, sessionId, resume, timeoutMs, signal, onEvent, say })
 // -> { costUsd, result, question?, next?, hold? } (a thrown error may carry costUsd too). question: the step needs the contact's
 // answer, so the request goes to info_pedida with it instead of next (the owner decides from the portal whether to ask).
 // next: a status other than the step's default (the review fix round), checked against TRANSITIONS. hold: the request stays
@@ -65,7 +65,7 @@ export function createPipeline({
     // A step that ignores its signal still loses the race: cancel and timeout never wait for it.
     const aborted = new Promise((_, reject) => controller.signal.addEventListener('abort', () => reject(new Error(controller.signal.reason)), { once: true }));
     const call = () => steps[def.step]({
-      request: r, budgetUsd: Math.min(def.capUsd, remaining), sessionId: session, resume, timeoutMs: def.timeoutMs, signal: controller.signal, onEvent: run.event, say,
+      request: r, sessionId: session, resume, timeoutMs: def.timeoutMs, signal: controller.signal, onEvent: run.event, say,
     });
     let out;
     let err;

@@ -86,7 +86,7 @@ export function createReviewStep({
   projectsYaml = () => readFileSync(workspace.projectsYaml, 'utf8'), requestsDir = workspace.requestsDir,
 }) {
   const settings = planSettings(workspace.root);
-  return async ({ request, budgetUsd, timeoutMs, signal, onEvent, say = async () => {} }) => {
+  return async ({ request, timeoutMs, signal, onEvent, say = async () => {} }) => {
     const projects = readProjects(projectsYaml());
     const { blocks, evidence } = requests.detail(request.id);
     const dir = join(requestsDir, String(request.id));
@@ -94,10 +94,13 @@ export function createReviewStep({
     let costUsd = 0;
     try {
       for (const b of blocks) {
-        // ponytail: blocks reviewed one after another, each with an even share of the step budget and the whole timeout.
+        // Runs have no CLI budget cap: stop before another reviewer once this step's runs put the request over budget.
+        const spent = request.costUsd + costUsd;
+        if (spent > request.budgetUsd) throw new Error(`presupuesto excedido en la revisión ($${spent.toFixed(2)} de $${request.budgetUsd.toFixed(2)})`);
+        // ponytail: blocks reviewed one after another, each with the whole timeout.
         const t = await runStep({
           prompt: reviewPrompt(request, evidence, b, dir, profile), args: REVIEW_ARGS, settings,
-          budgetUsd: budgetUsd / blocks.length, timeoutMs, signal, onEvent,
+          timeoutMs, signal, onEvent,
         });
         costUsd += Number(t.costUsd) || 0;
         const v = parseVerdict(t.result);
